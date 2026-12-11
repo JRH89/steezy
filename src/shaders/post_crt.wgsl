@@ -30,52 +30,90 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
     return out;
 }
 
+fn crt_curve(uv: vec2<f32>) -> vec2<f32> {
+    let c = uv * 2.0 - 1.0;
+    let offset = c.yx / vec2<f32>(5.2, 4.6);
+    let warped = c + c * offset * offset;
+    return warped * 0.5 + 0.5;
+}
+
+fn rounded_bezel_mask(uv: vec2<f32>, res: vec2<f32>) -> f32 {
+    let aspect = res.x / max(res.y, 1.0);
+    let p = abs(uv - 0.5) * vec2<f32>(aspect, 1.0);
+    let half_ext = vec2<f32>(0.5 * aspect, 0.5) - vec2<f32>(0.028);
+    let d = length(max(p - half_ext, vec2<f32>(0.0))) - 0.028;
+    return 1.0 - smoothstep(-0.004, 0.004, d);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    // Gentle barrel curvature
-    let centered = in.uv * 2.0 - 1.0;
-    let r2 = dot(centered, centered);
-    let curved_uv = centered * (1.0 + 0.025 * r2) * 0.5 + 0.5;
+    var uv = crt_curve(in.uv);
 
-    if (curved_uv.x < 0.0 || curved_uv.x > 1.0 || curved_uv.y < 0.0 || curved_uv.y > 1.0) {
-        return vec4<f32>(0.015, 0.015, 0.025, 1.0);
+    // Subtle horizontal sync jitter on command error
+    if (u.error_pulse > 0.01) {
+        let sync_tear = sin(uv.y * 42.0 + u.time * 45.0) * 0.003 * u.error_pulse;
+        uv.x = uv.x + sync_tear;
+    }
+
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+        return vec4<f32>(0.008, 0.008, 0.014, 1.0);
+    }
+
+    let bezel = rounded_bezel_mask(uv, u.resolution);
+    if (bezel <= 0.001) {
+        return vec4<f32>(0.008, 0.008, 0.014, 1.0);
     }
 
     let texel = 1.0 / max(u.resolution, vec2<f32>(1.0));
 
-    // Chromatic aberration
-    let ca = 0.0009 * (1.0 + 1.5 * u.error_pulse);
-    let r = textureSample(scene_tex, scene_sampler, curved_uv + vec2<f32>(ca, 0.0)).r;
-    let g = textureSample(scene_tex, scene_sampler, curved_uv).g;
-    let b = textureSample(scene_tex, scene_sampler, curved_uv - vec2<f32>(ca, 0.0)).b;
-    let a = textureSample(scene_tex, scene_sampler, curved_uv).a;
+    // Subtle edge chromatic convergence error
+    let edge_r2 = dot(uv * 2.0 - 1.0, uv * 2.0 - 1.0);
+    let ca = (0.0005 + 0.0007 * edge_r2) * (1.0 + 1.4 * u.error_pulse);
+    let r = textureSample(scene_tex, scene_sampler, clamp(uv + vec2<f32>(ca, 0.0), vec2<f32>(0.0), vec2<f32>(1.0))).r;
+    let g = textureSample(scene_tex, scene_sampler, uv).g;
+    let b = textureSample(scene_tex, scene_sampler, clamp(uv - vec2<f32>(ca, 0.0), vec2<f32>(0.0), vec2<f32>(1.0))).b;
+    let a = textureSample(scene_tex, scene_sampler, uv).a;
     var col = vec3<f32>(r, g, b);
 
-    // Horizontal phosphor halation / bloom on bright pixels
-    let p_left = textureSample(scene_tex, scene_sampler, curved_uv - vec2<f32>(texel.x * 2.0, 0.0)).rgb;
-    let p_right = textureSample(scene_tex, scene_sampler, curved_uv + vec2<f32>(texel.x * 2.0, 0.0)).rgb;
-    let p_up = textureSample(scene_tex, scene_sampler, curved_uv - vec2<f32>(0.0, texel.y * 1.5)).rgb;
-    let p_down = textureSample(scene_tex, scene_sampler, curved_uv + vec2<f32>(0.0, texel.y * 1.5)).rgb;
-    let halo = (p_left + p_right) * 0.28 + (p_up + p_down) * 0.14;
-    let halo_lum = dot(halo, vec3<f32>(0.2126, 0.7152, 0.0722));
-    col = col + halo * smoothstep(0.12, 0.75, halo_lum) * (0.36 + 0.14 * u.keystroke_pulse);
+    // 2-ring Gaussian phosphor halation (bright glyphs glow into dark glass)
+    var bloom = vec3<f32>(0.0);
+    bloom = bloom + textureSample(scene_tex, scene_sampler, clamp(uv + vec2<f32>(texel.x * 1.5, 0.0), vec2<f32>(0.0), vec2<f32>(1.0))).rgb * 0.22;
+    bloom = bloom + textureSample(scene_tex, scene_sampler, clamp(uv - vec2<f32>(texel.x * 1.5, 0.0), vec2<f32>(0.0), vec2<f32>(1.0))).rgb * 0.22;
+    bloom = bloom + textureSample(scene_tex, scene_sampler, clamp(uv + vec2<f32>(texel.x * 3.5, 0.0), vec2<f32>(0.0), vec2<f32>(1.0))).rgb * 0.12;
+    bloom = bloom + textureSample(scene_tex, scene_sampler, clamp(uv - vec2<f32>(texel.x * 3.5, 0.0), vec2<f32>(0.0), vec2<f32>(1.0))).rgb * 0.12;
+    bloom = bloom + textureSample(scene_tex, scene_sampler, clamp(uv + vec2<f32>(0.0, texel.y * 1.8), vec2<f32>(0.0), vec2<f32>(1.0))).rgb * 0.16;
+    bloom = bloom + textureSample(scene_tex, scene_sampler, clamp(uv - vec2<f32>(0.0, texel.y * 1.8), vec2<f32>(0.0), vec2<f32>(1.0))).rgb * 0.16;
 
-    // RGB aperture-grille phosphor subpixel triad mask
-    let px = curved_uv.x * u.resolution.x;
+    let bloom_lum = dot(bloom, vec3<f32>(0.2126, 0.7152, 0.0722));
+    col = col + bloom * smoothstep(0.08, 0.72, bloom_lum) * (0.42 + 0.16 * u.keystroke_pulse);
+
+    // Sony Trinitron RGB aperture-grille phosphor triads
+    let px = uv.x * u.resolution.x;
     let triad = px - floor(px / 3.0) * 3.0;
-    var mask = vec3<f32>(0.84, 0.84, 0.84);
+    var grille = vec3<f32>(0.85, 0.85, 0.85);
     if (triad < 1.0) {
-        mask = vec3<f32>(1.14, 0.82, 0.82);
+        grille = vec3<f32>(1.16, 0.84, 0.84);
     } else if (triad < 2.0) {
-        mask = vec3<f32>(0.82, 1.14, 0.82);
+        grille = vec3<f32>(0.84, 1.16, 0.84);
     } else {
-        mask = vec3<f32>(0.82, 0.82, 1.14);
+        grille = vec3<f32>(0.84, 0.84, 1.16);
     }
-    col = col * mask;
 
-    // Scanlines & shadow-mask vignette
-    let scan = 0.88 + 0.12 * sin(curved_uv.y * u.resolution.y * 3.14159);
-    let vig = 1.0 - 0.20 * r2;
+    // Slot-mask subtle horizontal phosphor cell break
+    let py = uv.y * u.resolution.y;
+    let slot = 0.94 + 0.06 * sin(py * 2.094 + floor(px / 3.0) * 1.57);
+    col = col * grille * slot;
 
-    return vec4<f32>(col * scan * vig, a);
+    // Beam-width modulated scanlines (brighter lines stay fuller, dark lines stay crisp)
+    let lum = dot(col, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let scan_depth = mix(0.16, 0.06, clamp(lum * 1.6, 0.0, 1.0));
+    let scan = (1.0 - scan_depth) + scan_depth * sin(py * 3.14159);
+
+    // Subtle glass reflection & vignette
+    let vig = 1.0 - 0.16 * edge_r2;
+    let glass_glare = exp(-length(uv - vec2<f32>(0.25, 0.18)) * 4.5) * 0.018;
+    let phosphor_floor = vec3<f32>(0.012, 0.015, 0.022);
+
+    let final_rgb = (max(col, phosphor_floor) * scan * vig + glass_glare) * bezel;
+    return vec4<f32>(final_rgb, a);
 }
