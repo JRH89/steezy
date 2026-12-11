@@ -95,17 +95,24 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let a = textureSample(scene_tex, scene_sampler, uv).a;
     var col = vec3<f32>(r, g, b);
 
-    // 2-ring Gaussian phosphor halation (bright glyphs glow into dark glass)
+    // 2-ring Gaussian phosphor halation (bright glyphs glow softly into dark glass)
     var bloom = vec3<f32>(0.0);
-    bloom = bloom + textureSample(scene_tex, scene_sampler, clamp(uv + vec2<f32>(texel.x * 1.5, 0.0), vec2<f32>(0.0), vec2<f32>(1.0))).rgb * 0.22;
-    bloom = bloom + textureSample(scene_tex, scene_sampler, clamp(uv - vec2<f32>(texel.x * 1.5, 0.0), vec2<f32>(0.0), vec2<f32>(1.0))).rgb * 0.22;
-    bloom = bloom + textureSample(scene_tex, scene_sampler, clamp(uv + vec2<f32>(texel.x * 3.5, 0.0), vec2<f32>(0.0), vec2<f32>(1.0))).rgb * 0.12;
-    bloom = bloom + textureSample(scene_tex, scene_sampler, clamp(uv - vec2<f32>(texel.x * 3.5, 0.0), vec2<f32>(0.0), vec2<f32>(1.0))).rgb * 0.12;
-    bloom = bloom + textureSample(scene_tex, scene_sampler, clamp(uv + vec2<f32>(0.0, texel.y * 1.8), vec2<f32>(0.0), vec2<f32>(1.0))).rgb * 0.16;
-    bloom = bloom + textureSample(scene_tex, scene_sampler, clamp(uv - vec2<f32>(0.0, texel.y * 1.8), vec2<f32>(0.0), vec2<f32>(1.0))).rgb * 0.16;
+    bloom = bloom + textureSample(scene_tex, scene_sampler, clamp(uv + vec2<f32>(texel.x * 2.0, 0.0), vec2<f32>(0.0), vec2<f32>(1.0))).rgb * 0.20;
+    bloom = bloom + textureSample(scene_tex, scene_sampler, clamp(uv - vec2<f32>(texel.x * 2.0, 0.0), vec2<f32>(0.0), vec2<f32>(1.0))).rgb * 0.20;
+    bloom = bloom + textureSample(scene_tex, scene_sampler, clamp(uv + vec2<f32>(texel.x * 4.5, 0.0), vec2<f32>(0.0), vec2<f32>(1.0))).rgb * 0.12;
+    bloom = bloom + textureSample(scene_tex, scene_sampler, clamp(uv - vec2<f32>(texel.x * 4.5, 0.0), vec2<f32>(0.0), vec2<f32>(1.0))).rgb * 0.12;
+    bloom = bloom + textureSample(scene_tex, scene_sampler, clamp(uv + vec2<f32>(0.0, texel.y * 2.2), vec2<f32>(0.0), vec2<f32>(1.0))).rgb * 0.14;
+    bloom = bloom + textureSample(scene_tex, scene_sampler, clamp(uv - vec2<f32>(0.0, texel.y * 2.2), vec2<f32>(0.0), vec2<f32>(1.0))).rgb * 0.14;
+    bloom = bloom + textureSample(scene_tex, scene_sampler, clamp(uv + vec2<f32>(texel.x * 2.5, texel.y * 2.5), vec2<f32>(0.0), vec2<f32>(1.0))).rgb * 0.08;
+    bloom = bloom + textureSample(scene_tex, scene_sampler, clamp(uv - vec2<f32>(texel.x * 2.5, texel.y * 2.5), vec2<f32>(0.0), vec2<f32>(1.0))).rgb * 0.08;
 
     let bloom_lum = dot(bloom, vec3<f32>(0.2126, 0.7152, 0.0722));
-    col = col + bloom * smoothstep(0.08, 0.72, bloom_lum) * (0.42 + 0.16 * u.keystroke_pulse + 0.35 * fx);
+    col = col + bloom * smoothstep(0.05, 0.65, bloom_lum) * (0.64 + 0.22 * u.keystroke_pulse + 0.35 * fx);
+
+    // Soft phosphor glow around the cursor inside the curved tube
+    let aspect = u.resolution.x / max(u.resolution.y, 1.0);
+    let d_cur = length((uv - u.cursor_pos) * vec2<f32>(aspect, 1.0));
+    col = col + vec3<f32>(0.35, 0.88, 1.0) * exp(-d_cur * 12.0) * (0.09 + 0.12 * u.keystroke_pulse);
 
     // Sony Trinitron RGB aperture-grille phosphor triads
     let px = uv.x * u.resolution.x;
