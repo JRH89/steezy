@@ -1,0 +1,23 @@
+[package]
+name = "steezy"
+version = "0.1.0"
+edition = "2021"
+description = "A native GPU-accelerated terminal emulator with reactive WGSL shaders, physics cursor, command blocks, and a fuzzy command palette."
+license = "MIT"
+
+[dependencies]
+alacritty_terminal = "0.24"
+arboard = "3"
+base64 = "0.22"
+bytemuck = { version = "1", features = ["derive"] }
+dirs = "6"
+env_logger = "0.11"
+glyphon = "0.8"
+image = { version = "0.25", default-features = false, features = ["png"] }
+log = "0.4"
+polling = "3"
+pollster = "0.4"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+wgpu = "24"
+winit = "0.30"

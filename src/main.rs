@@ -1,0 +1,139 @@
+mod app;
+mod banner;
+mod blocks;
+mod config;
+mod kitty_gfx;
+mod palette;
+mod pane;
+mod renderer;
+mod search;
+mod session;
+mod smart_install;
+mod terminal;
+
+use app::App;
+use config::Config;
+use std::path::PathBuf;
+use terminal::AppEvent;
+use winit::event_loop::EventLoop;
+
+struct CliArgs {
+    working_dir: Option<PathBuf>,
+    initial_cmd: Option<Vec<String>>,
+    daemon_name: Option<String>,
+    attach_name: Option<String>,
+    list_sessions: bool,
+}
+
+fn parse_args() -> CliArgs {
+    let mut args = std::env::args().skip(1);
+    let mut working_dir = None;
+    let mut initial_cmd = None;
+    let mut daemon_name = None;
+    let mut attach_name = None;
+    let mut list_sessions = false;
+    while let Some(arg) = args.next() {
+        if let Some(dir) = arg.strip_prefix("--dir=") {
+            working_dir = Some(PathBuf::from(dir));
+        } else if arg == "--dir" {
+            if let Some(dir) = args.next() {
+                working_dir = Some(PathBuf::from(dir));
+            }
+        } else if arg == "--sessions" {
+            list_sessions = true;
+        } else if let Some(name) = arg.strip_prefix("--daemon=") {
+            daemon_name = Some(name.to_string());
+        } else if arg == "--daemon" {
+            daemon_name = args.next();
+        } else if let Some(name) = arg.strip_prefix("--attach=") {
+            attach_name = Some(name.to_string());
+        } else if arg == "--attach" {
+            attach_name = args.next();
+        } else if let Some(name) = arg.strip_prefix("--session=") {
+            ensure_session_daemon(&name, working_dir.as_deref());
+            attach_name = Some(name.to_string());
+        } else if arg == "--session" {
+            if let Some(name) = args.next() {
+                ensure_session_daemon(&name, working_dir.as_deref());
+                attach_name = Some(name);
+            }
+        } else if arg.starts_with("--app-id=") {
+            // Accepted for xdg-terminal-exec / omarchy compatibility.
+        } else if arg == "--app-id" {
+            let _ = args.next();
+        } else if arg == "-e" || arg == "--" {
+            let rest: Vec<String> = args.collect();
+            if !rest.is_empty() {
+                initial_cmd = Some(rest);
+            }
+            break;
+        }
+    }
+    CliArgs {
+        working_dir,
+        initial_cmd,
+        daemon_name,
+        attach_name,
+        list_sessions,
+    }
+}
+
+fn ensure_session_daemon(name: &str, working_dir: Option<&std::path::Path>) {
+    let sock = session::socket_path(name);
+    if std::os::unix::net::UnixStream::connect(&sock).is_ok() {
+        return;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("--daemon").arg(name);
+        if let Some(dir) = working_dir {
+            cmd.arg("--dir").arg(dir);
+        }
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        if cmd.spawn().is_ok() {
+            for _ in 0..40 {
+                if std::os::unix::net::UnixStream::connect(&sock).is_ok() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        }
+    }
+}
+
+fn main() {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    let cli = parse_args();
+    let config = Config::load();
+
+    if cli.list_sessions {
+        let sessions = session::list_sessions();
+        if sessions.is_empty() {
+            println!("No active steezy sessions.");
+        } else {
+            for s in sessions {
+                println!("{s}");
+            }
+        }
+        return;
+    }
+
+    if let Some(name) = cli.daemon_name {
+        if let Err(e) = session::run_daemon(&name, config.shell.as_deref(), cli.working_dir.as_deref()) {
+            eprintln!("steezy daemon error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    let event_loop = EventLoop::<AppEvent>::with_user_event()
+        .build()
+        .expect("create winit event loop");
+    let proxy = event_loop.create_proxy();
+    let mut app = App::new(proxy, config, cli.working_dir, cli.initial_cmd, cli.attach_name);
+    if let Err(e) = event_loop.run_app(&mut app) {
+        log::error!("steezy event loop exited with error: {e}");
+    }
+}

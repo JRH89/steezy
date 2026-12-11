@@ -1,0 +1,2093 @@
+use crate::blocks::BlockStatus;
+use crate::config::{Config, Rgba, ShaderPreset, Theme};
+use crate::kitty_gfx::KittyImageStore;
+use crate::palette::CommandPalette;
+use crate::pane::{PaneId, Rect};
+use crate::search::SearchOverlay;
+use crate::smart_install::SmartInstallOverlay;
+use crate::terminal::PaneSnapshot;
+
+pub const TAB_BAR_H: f32 = 30.0;
+
+pub struct TabBarItem<'a> {
+    pub title: &'a str,
+    pub active: bool,
+    pub status: BlockStatus,
+}
+
+pub struct OverviewCard<'a> {
+    pub tab_idx: usize,
+    pub title: &'a str,
+    pub active: bool,
+    pub status: BlockStatus,
+    pub preview_lines: Vec<String>,
+}
+use alacritty_terminal::vte::ansi::CursorShape;
+use bytemuck::{Pod, Zeroable};
+use glyphon::{
+    fontdb, Attrs, Buffer, Cache, Color as GlyphonColor, Family, FontSystem, Metrics, Resolution,
+    Shaping, Style, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport, Weight,
+};
+use std::collections::HashMap;
+use std::sync::Arc;
+use wgpu::util::DeviceExt;
+use winit::window::Window;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ScreenUniform {
+    resolution: [f32; 2],
+    _pad: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct PostUniforms {
+    pub resolution: [f32; 2],
+    pub time: f32,
+    pub dt: f32,
+    pub cursor_pos: [f32; 2],
+    pub cursor_vel: [f32; 2],
+    pub keystroke_pulse: f32,
+    pub error_pulse: f32,
+    pub success_pulse: f32,
+    pub _pad: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct QuadVertex {
+    pos: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct QuadInstance {
+    rect: [f32; 4],
+    color: [f32; 4],
+}
+
+/// Spring-damped physics cursor state for smooth 120fps motion + velocity trail.
+#[derive(Debug, Clone)]
+pub struct PhysicsCursor {
+    pub x: f32,
+    pub y: f32,
+    pub vx: f32,
+    pub vy: f32,
+    pub initialized: bool,
+}
+
+impl Default for PhysicsCursor {
+    fn default() -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            vx: 0.0,
+            vy: 0.0,
+            initialized: false,
+        }
+    }
+}
+
+impl PhysicsCursor {
+    pub fn step(&mut self, target_x: f32, target_y: f32, dt: f32, enabled: bool) -> bool {
+        if !self.initialized || !enabled {
+            self.x = target_x;
+            self.y = target_y;
+            self.vx = 0.0;
+            self.vy = 0.0;
+            self.initialized = true;
+            return false;
+        }
+        let dt = dt.clamp(0.001, 0.05);
+        let stiffness = 420.0;
+        let damping = 32.0;
+        let ax = (target_x - self.x) * stiffness - self.vx * damping;
+        let ay = (target_y - self.y) * stiffness - self.vy * damping;
+        self.vx += ax * dt;
+        self.vy += ay * dt;
+        self.x += self.vx * dt;
+        self.y += self.vy * dt;
+
+        let dist = ((target_x - self.x).powi(2) + (target_y - self.y).powi(2)).sqrt();
+        let speed = (self.vx.powi(2) + self.vy.powi(2)).sqrt();
+        dist > 0.25 || speed > 1.0
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ImageUniform {
+    rect: [f32; 4],
+    resolution: [f32; 2],
+    _pad: [f32; 2],
+}
+
+pub struct PaneRenderInput<'a> {
+    pub _id: PaneId,
+    pub rect: Rect,
+    pub focused: bool,
+    pub snapshot: &'a PaneSnapshot,
+    pub block_status: BlockStatus,
+    pub kitty_images: &'a KittyImageStore,
+    pub _title: &'a str,
+}
+
+pub struct Renderer {
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    surface_config: wgpu::SurfaceConfiguration,
+
+    // Offscreen scene target for two-pass post-processing
+    scene_texture: wgpu::Texture,
+    scene_view: wgpu::TextureView,
+    scene_sampler: wgpu::Sampler,
+
+    // Quad pipeline
+    quad_pipeline: wgpu::RenderPipeline,
+    quad_vertex_buf: wgpu::Buffer,
+    screen_uniform_buf: wgpu::Buffer,
+    screen_bind_group: wgpu::BindGroup,
+
+    // Kitty image pipeline
+    image_pipeline: wgpu::RenderPipeline,
+    image_bind_group_layout: wgpu::BindGroupLayout,
+    image_textures: HashMap<u32, (u32, u32, wgpu::TextureView)>,
+
+    // Post-process pipelines
+    post_pipelines: HashMap<ShaderPreset, wgpu::RenderPipeline>,
+    post_layout: wgpu::PipelineLayout,
+    post_uniform_buf: wgpu::Buffer,
+    post_bind_group_layout: wgpu::BindGroupLayout,
+    post_bind_group: wgpu::BindGroup,
+
+    // Text rendering (glyphon)
+    font_system: FontSystem,
+    swash_cache: SwashCache,
+    _glyphon_cache: Cache,
+    viewport: Viewport,
+    atlas: TextAtlas,
+    text_renderer: TextRenderer,
+    overlay_atlas: TextAtlas,
+    overlay_text_renderer: TextRenderer,
+
+    // Cached cell metrics & hit rects
+    pub cell_w: f32,
+    pub cell_h: f32,
+    pub last_tab_rects: Vec<Rect>,
+    pub last_new_tab_rect: Option<Rect>,
+    pub last_overview_rects: Vec<(usize, Rect)>,
+    primary_font_family: String,
+    omarchy_faces: Vec<(fontdb::ID, String)>,
+}
+
+impl Renderer {
+    pub fn new(window: Arc<Window>, config: &Config) -> Self {
+        let size = window.inner_size();
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let surface = instance
+            .create_surface(window.clone())
+            .expect("create wgpu surface");
+
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+        }))
+        .expect("no suitable GPU adapter found");
+
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("steezy-device"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::default(),
+                memory_hints: wgpu::MemoryHints::Performance,
+            },
+            None,
+        ))
+        .expect("create wgpu device");
+
+        let caps = surface.get_capabilities(&adapter);
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| f.is_srgb())
+            .unwrap_or(caps.formats[0]);
+
+        let surface_config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            present_mode: wgpu::PresentMode::AutoVsync,
+            alpha_mode: caps.alpha_modes[0],
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+        };
+        surface.configure(&device, &surface_config);
+
+        let (scene_texture, scene_view) =
+            create_scene_texture(&device, surface_config.width, surface_config.height, format);
+
+        let scene_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("scene-sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        // Quad pipeline
+        let quad_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("quad-shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/quad.wgsl").into()),
+        });
+
+        let screen_uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("screen-uniform"),
+            contents: bytemuck::bytes_of(&ScreenUniform {
+                resolution: [surface_config.width as f32, surface_config.height as f32],
+                _pad: [0.0; 2],
+            }),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let screen_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("screen-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+
+        let screen_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("screen-bg"),
+            layout: &screen_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: screen_uniform_buf.as_entire_binding(),
+            }],
+        });
+
+        let quad_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("quad-layout"),
+            bind_group_layouts: &[&screen_bgl],
+            push_constant_ranges: &[],
+        });
+
+        let quad_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("quad-pipeline"),
+            layout: Some(&quad_layout),
+            vertex: wgpu::VertexState {
+                module: &quad_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[
+                    wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<QuadVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &[wgpu::VertexAttribute {
+                            offset: 0,
+                            shader_location: 0,
+                            format: wgpu::VertexFormat::Float32x2,
+                        }],
+                    },
+                    wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<QuadInstance>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &[
+                            wgpu::VertexAttribute {
+                                offset: 0,
+                                shader_location: 1,
+                                format: wgpu::VertexFormat::Float32x4,
+                            },
+                            wgpu::VertexAttribute {
+                                offset: 16,
+                                shader_location: 2,
+                                format: wgpu::VertexFormat::Float32x4,
+                            },
+                        ],
+                    },
+                ],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &quad_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let quad_verts = [
+            QuadVertex { pos: [0.0, 0.0] },
+            QuadVertex { pos: [1.0, 0.0] },
+            QuadVertex { pos: [0.0, 1.0] },
+            QuadVertex { pos: [1.0, 0.0] },
+            QuadVertex { pos: [1.0, 1.0] },
+            QuadVertex { pos: [0.0, 1.0] },
+        ];
+        let quad_vertex_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("quad-verts"),
+            contents: bytemuck::cast_slice(&quad_verts),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+
+        // Kitty image pipeline
+        let image_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("image-shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/image.wgsl").into()),
+        });
+        let image_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("image-bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+        let image_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("image-layout"),
+            bind_group_layouts: &[&image_bind_group_layout],
+            push_constant_ranges: &[],
+        });
+        let image_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("image-pipeline"),
+            layout: Some(&image_layout),
+            vertex: wgpu::VertexState {
+                module: &image_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &image_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        // Post-process pipelines
+        let post_uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("post-uniform"),
+            contents: bytemuck::bytes_of(&PostUniforms {
+                resolution: [surface_config.width as f32, surface_config.height as f32],
+                time: 0.0,
+                dt: 0.016,
+                cursor_pos: [0.5, 0.5],
+                cursor_vel: [0.0, 0.0],
+                keystroke_pulse: 0.0,
+                error_pulse: 0.0,
+                success_pulse: 0.0,
+                _pad: 0.0,
+            }),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let post_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("post-bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+
+        let post_bind_group = create_post_bind_group(
+            &device,
+            &post_bind_group_layout,
+            &scene_view,
+            &scene_sampler,
+            &post_uniform_buf,
+        );
+
+        let post_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("post-layout"),
+            bind_group_layouts: &[&post_bind_group_layout],
+            push_constant_ranges: &[],
+        });
+
+        let mut post_pipelines = HashMap::new();
+        for (preset, src) in [
+            (ShaderPreset::Clean, include_str!("../shaders/post_clean.wgsl")),
+            (ShaderPreset::Crt, include_str!("../shaders/post_crt.wgsl")),
+            (ShaderPreset::NeonBloom, include_str!("../shaders/post_bloom.wgsl")),
+            (ShaderPreset::CyberPulse, include_str!("../shaders/post_cyber.wgsl")),
+        ] {
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(preset.label()),
+                source: wgpu::ShaderSource::Wgsl(src.into()),
+            });
+            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(preset.label()),
+                layout: Some(&post_layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            });
+            post_pipelines.insert(preset, pipeline);
+        }
+
+        // Glyphon setup
+        let mut font_system = FontSystem::new();
+        let swash_cache = SwashCache::new();
+        let glyphon_cache = Cache::new(&device);
+        let mut viewport = Viewport::new(&device, &glyphon_cache);
+        viewport.update(
+            &queue,
+            Resolution {
+                width: surface_config.width,
+                height: surface_config.height,
+            },
+        );
+        let mut atlas = TextAtlas::new(&device, &queue, &glyphon_cache, format);
+        let text_renderer =
+            TextRenderer::new(&mut atlas, &device, wgpu::MultisampleState::default(), None);
+
+        let mut overlay_atlas = TextAtlas::new(&device, &queue, &glyphon_cache, format);
+        let overlay_text_renderer = TextRenderer::new(
+            &mut overlay_atlas,
+            &device,
+            wgpu::MultisampleState::default(),
+            None,
+        );
+
+        let omarchy_faces: Vec<(fontdb::ID, String)> = font_system
+            .db()
+            .faces()
+            .filter_map(|f| {
+                f.families.iter().find_map(|(name, _)| {
+                    if name.eq_ignore_ascii_case("omarchy")
+                        || name.eq_ignore_ascii_case("Omarchy Logo Small")
+                    {
+                        Some((f.id, name.clone()))
+                    } else {
+                        None
+                    }
+                })
+            })
+            .collect();
+
+        let primary_font_family = if config.font_family == "monospace" {
+            if font_system
+                .db()
+                .faces()
+                .any(|f| f.families.iter().any(|(n, _)| n == "JetBrainsMono Nerd Font"))
+            {
+                "JetBrainsMono Nerd Font".to_string()
+            } else {
+                "monospace".to_string()
+            }
+        } else {
+            config.font_family.clone()
+        };
+
+        let (cell_w, cell_h) = measure_cell(
+            &mut font_system,
+            &primary_font_family,
+            config.font_size,
+            config.line_height,
+        );
+
+        Self {
+            surface,
+            device,
+            queue,
+            surface_config,
+            scene_texture,
+            scene_view,
+            scene_sampler,
+            quad_pipeline,
+            quad_vertex_buf,
+            screen_uniform_buf,
+            screen_bind_group,
+            image_pipeline,
+            image_bind_group_layout,
+            image_textures: HashMap::new(),
+            post_pipelines,
+            post_layout,
+            post_uniform_buf,
+            post_bind_group_layout,
+            post_bind_group,
+            font_system,
+            swash_cache,
+            _glyphon_cache: glyphon_cache,
+            viewport,
+            atlas,
+            text_renderer,
+            overlay_atlas,
+            overlay_text_renderer,
+            cell_w,
+            cell_h,
+            last_tab_rects: Vec::new(),
+            last_new_tab_rect: None,
+            last_overview_rects: Vec::new(),
+            primary_font_family,
+            omarchy_faces,
+        }
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.surface_config.width = width;
+        self.surface_config.height = height;
+        self.surface.configure(&self.device, &self.surface_config);
+
+        let (tex, view) = create_scene_texture(
+            &self.device,
+            width,
+            height,
+            self.surface_config.format,
+        );
+        self.scene_texture = tex;
+        self.scene_view = view;
+        self.post_bind_group = create_post_bind_group(
+            &self.device,
+            &self.post_bind_group_layout,
+            &self.scene_view,
+            &self.scene_sampler,
+            &self.post_uniform_buf,
+        );
+
+        self.queue.write_buffer(
+            &self.screen_uniform_buf,
+            0,
+            bytemuck::bytes_of(&ScreenUniform {
+                resolution: [width as f32, height as f32],
+                _pad: [0.0; 2],
+            }),
+        );
+        self.viewport.update(&self.queue, Resolution { width, height });
+    }
+
+    pub fn update_metrics(&mut self, config: &Config) {
+        let (cw, ch) = measure_cell(
+            &mut self.font_system,
+            &self.primary_font_family,
+            config.font_size,
+            config.line_height,
+        );
+        self.cell_w = cw;
+        self.cell_h = ch;
+    }
+
+    pub fn load_custom_shader(&mut self, src: &str) {
+        let module = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("custom-wgsl"),
+                source: wgpu::ShaderSource::Wgsl(src.into()),
+            });
+        let pipeline = self
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("custom-wgsl-pipeline"),
+                layout: Some(&self.post_layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: self.surface_config.format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            });
+        self.post_pipelines.insert(ShaderPreset::Custom, pipeline);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render(
+        &mut self,
+        config: &Config,
+        theme: &Theme,
+        tabs: &[TabBarItem<'_>],
+        panes: &[PaneRenderInput<'_>],
+        cursor_phys: &PhysicsCursor,
+        palette: &CommandPalette,
+        search: &SearchOverlay,
+        smart_install: &SmartInstallOverlay,
+        overview_cards: Option<&[OverviewCard<'_>]>,
+        toast: Option<(&str, f32)>,
+        uniforms: PostUniforms,
+    ) {
+        let frame = match self.surface.get_current_texture() {
+            Ok(f) => f,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                self.surface.configure(&self.device, &self.surface_config);
+                return;
+            }
+            Err(e) => {
+                log::warn!("surface error: {e:?}");
+                return;
+            }
+        };
+        let swap_view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+
+        self.queue
+            .write_buffer(&self.post_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+
+        let mut bg_quads: Vec<QuadInstance> = Vec::with_capacity(256);
+        let mut image_draws: Vec<wgpu::BindGroup> = Vec::new();
+        let mut overlay_quads: Vec<QuadInstance> = Vec::with_capacity(32);
+        let mut term_buffers: Vec<(Buffer, f32, f32, Rect)> = Vec::new();
+        let mut overlay_buffers: Vec<(Buffer, f32, f32, Rect)> = Vec::new();
+
+        let line_h = (config.font_size * config.line_height).ceil();
+        let metrics = Metrics::new(config.font_size, line_h);
+        let pad = config.padding_px;
+
+        for pane in panes {
+            // Pane border & subtle focus glow
+            let border_col = if pane.focused {
+                theme.border_active
+            } else {
+                theme.border_inactive
+            };
+            bg_quads.push(QuadInstance {
+                rect: [pane.rect.x, pane.rect.y, pane.rect.w, pane.rect.h],
+                color: border_col.to_linear_array(),
+            });
+            bg_quads.push(QuadInstance {
+                rect: [
+                    pane.rect.x + 1.0,
+                    pane.rect.y + 1.0,
+                    (pane.rect.w - 2.0).max(0.0),
+                    (pane.rect.h - 2.0).max(0.0),
+                ],
+                color: theme.background.to_linear_array(),
+            });
+
+            // Command block left-gutter status accent
+            if config.command_blocks {
+                let status_col = match pane.block_status {
+                    BlockStatus::Prompting => theme.accent,
+                    BlockStatus::Running => theme.block_running,
+                    BlockStatus::Finished(0) => theme.block_success,
+                    BlockStatus::Finished(_) => theme.block_error,
+                };
+                bg_quads.push(QuadInstance {
+                    rect: [
+                        pane.rect.x + 3.0,
+                        pane.rect.y + 6.0,
+                        3.0,
+                        (pane.rect.h - 12.0).max(0.0),
+                    ],
+                    color: status_col.to_linear_array(),
+                });
+            }
+
+            let origin_x = pane.rect.x + pad;
+            let origin_y = pane.rect.y + pad;
+
+            // Upload & queue Kitty inline images for this pane
+            for placement in &pane.kitty_images.placements {
+                if let Some(img) = pane.kitty_images.images.get(&placement.image_id) {
+                    let needs_upload = self
+                        .image_textures
+                        .get(&img.id)
+                        .is_none_or(|(w, h, _)| *w != img.width || *h != img.height);
+                    if needs_upload {
+                        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                            label: Some("kitty-img"),
+                            size: wgpu::Extent3d {
+                                width: img.width.max(1),
+                                height: img.height.max(1),
+                                depth_or_array_layers: 1,
+                            },
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                                | wgpu::TextureUsages::COPY_DST,
+                            view_formats: &[],
+                        });
+                        self.queue.write_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &tex,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            &img.rgba,
+                            wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(4 * img.width),
+                                rows_per_image: Some(img.height),
+                            },
+                            wgpu::Extent3d {
+                                width: img.width,
+                                height: img.height,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                        self.image_textures.insert(img.id, (img.width, img.height, view));
+                    }
+                    if let Some((_, _, view)) = self.image_textures.get(&img.id) {
+                        let ubuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("img-uniform"),
+                            contents: bytemuck::bytes_of(&ImageUniform {
+                                rect: [
+                                    origin_x + placement.col as f32 * self.cell_w,
+                                    origin_y + placement.row as f32 * self.cell_h,
+                                    placement.cols as f32 * self.cell_w,
+                                    placement.rows as f32 * self.cell_h,
+                                ],
+                                resolution: [
+                                    self.surface_config.width as f32,
+                                    self.surface_config.height as f32,
+                                ],
+                                _pad: [0.0; 2],
+                            }),
+                            usage: wgpu::BufferUsages::UNIFORM,
+                        });
+                        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("img-bg"),
+                            layout: &self.image_bind_group_layout,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: ubuf.as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: wgpu::BindingResource::TextureView(view),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 2,
+                                    resource: wgpu::BindingResource::Sampler(&self.scene_sampler),
+                                },
+                            ],
+                        });
+                        image_draws.push(bg);
+                    }
+                }
+            }
+
+            // Cell backgrounds, selection, and underlines
+            for cell in &pane.snapshot.cells {
+                if let Some(bg) = cell.bg {
+                    bg_quads.push(QuadInstance {
+                        rect: [
+                            origin_x + cell.col as f32 * self.cell_w,
+                            origin_y + cell.row as f32 * self.cell_h,
+                            self.cell_w + 0.5,
+                            self.cell_h + 0.5,
+                        ],
+                        color: bg.to_linear_array(),
+                    });
+                }
+                if cell.underline {
+                    bg_quads.push(QuadInstance {
+                        rect: [
+                            origin_x + cell.col as f32 * self.cell_w,
+                            origin_y + (cell.row as f32 + 1.0) * self.cell_h - 2.0,
+                            self.cell_w,
+                            1.5,
+                        ],
+                        color: cell.fg.to_linear_array(),
+                    });
+                }
+            }
+
+            // Build grid-locked text runs per row so wide/PUA icons never shift subsequent columns.
+            #[derive(Clone, PartialEq)]
+            struct SpanStyle {
+                fg: Rgba,
+                bold: bool,
+                italic: bool,
+                custom_face_idx: Option<usize>,
+            }
+            struct GridRun {
+                start_col: usize,
+                row: usize,
+                spans: Vec<(String, SpanStyle)>,
+            }
+
+            let mut row_cells: Vec<Vec<(usize, char, SpanStyle)>> =
+                vec![Vec::new(); pane.snapshot.rows];
+            for cell in &pane.snapshot.cells {
+                if cell.row >= pane.snapshot.rows {
+                    continue;
+                }
+                let ch = if cell.ch == '\0' { ' ' } else { cell.ch };
+                if let Some((bx, by, bw, bh, alpha)) =
+                    block_element_rect(ch, origin_x + cell.col as f32 * self.cell_w, origin_y + cell.row as f32 * self.cell_h, self.cell_w, self.cell_h)
+                {
+                    let mut col = cell.fg;
+                    col.a *= alpha;
+                    bg_quads.push(QuadInstance {
+                        rect: [bx, by, bw, bh],
+                        color: col.to_linear_array(),
+                    });
+                    continue;
+                }
+                if emit_box_drawing_quads(
+                    ch,
+                    origin_x + cell.col as f32 * self.cell_w,
+                    origin_y + cell.row as f32 * self.cell_h,
+                    self.cell_w,
+                    self.cell_h,
+                    cell.fg.to_linear_array(),
+                    &mut bg_quads,
+                ) {
+                    continue;
+                }
+                let custom_face_idx = if ('\u{E000}'..='\u{F8FF}').contains(&ch) {
+                    find_custom_font_for_char(&mut self.font_system, &self.omarchy_faces, ch)
+                } else {
+                    None
+                };
+                row_cells[cell.row].push((
+                    cell.col,
+                    ch,
+                    SpanStyle {
+                        fg: cell.fg,
+                        bold: cell.bold,
+                        italic: cell.italic,
+                        custom_face_idx,
+                    },
+                ));
+            }
+
+            let primary_family = if self.primary_font_family == "monospace" {
+                Family::Monospace
+            } else {
+                Family::Name(&self.primary_font_family)
+            };
+
+            let mut runs: Vec<GridRun> = Vec::new();
+            for (r_idx, cells) in row_cells.into_iter().enumerate() {
+                let mut cur_run: Option<GridRun> = None;
+                let mut expected_col = 0usize;
+                for (col, ch, style) in cells {
+                    if !ch.is_ascii() {
+                        if let Some(run) = cur_run.take() {
+                            runs.push(run);
+                        }
+                        let mut s = String::with_capacity(4);
+                        s.push(ch);
+                        runs.push(GridRun {
+                            start_col: col,
+                            row: r_idx,
+                            spans: vec![(s, style)],
+                        });
+                        expected_col = col + 1;
+                    } else {
+                        let same_cont = cur_run
+                            .as_ref()
+                            .is_some_and(|_| col == expected_col);
+                        if !same_cont {
+                            if let Some(run) = cur_run.take() {
+                                runs.push(run);
+                            }
+                            cur_run = Some(GridRun {
+                                start_col: col,
+                                row: r_idx,
+                                spans: Vec::new(),
+                            });
+                        }
+                        let run = cur_run.as_mut().unwrap();
+                        if let Some((last_str, last_style)) = run.spans.last_mut() {
+                            if *last_style == style {
+                                last_str.push(ch);
+                                expected_col = col + 1;
+                                continue;
+                            }
+                        }
+                        let mut s = String::with_capacity(16);
+                        s.push(ch);
+                        run.spans.push((s, style));
+                        expected_col = col + 1;
+                    }
+                }
+                if let Some(run) = cur_run {
+                    runs.push(run);
+                }
+            }
+
+            for run in runs {
+                let rx = origin_x + run.start_col as f32 * self.cell_w;
+                let ry = origin_y + run.row as f32 * self.cell_h;
+                let max_w = (pane.rect.w - (rx - pane.rect.x) - pad).max(self.cell_w * 2.0);
+                let mut buf = Buffer::new(&mut self.font_system, metrics);
+                buf.set_size(&mut self.font_system, Some(max_w), Some(self.cell_h + 4.0));
+
+                let built: Vec<(String, Attrs)> = run
+                    .spans
+                    .into_iter()
+                    .map(|(text, style)| {
+                        let c = to_glyphon_color(style.fg);
+                        let fam = style
+                            .custom_face_idx
+                            .map(|idx| Family::Name(self.omarchy_faces[idx].1.as_str()))
+                            .unwrap_or(primary_family);
+                        let mut attrs = Attrs::new().family(fam).color(c);
+                        if style.bold {
+                            attrs = attrs.weight(Weight::BOLD);
+                        }
+                        if style.italic {
+                            attrs = attrs.style(Style::Italic);
+                        }
+                        (text, attrs)
+                    })
+                    .collect();
+                let span_refs: Vec<(&str, Attrs)> =
+                    built.iter().map(|(s, a)| (s.as_str(), a.clone())).collect();
+                buf.set_rich_text(
+                    &mut self.font_system,
+                    span_refs,
+                    Attrs::new().family(primary_family),
+                    Shaping::Advanced,
+                );
+                buf.shape_until_scroll(&mut self.font_system, false);
+                term_buffers.push((buf, rx, ry, pane.rect));
+            }
+
+            // Physics cursor + trail on focused pane
+            if pane.focused {
+                if pane.snapshot.display_offset > 0 {
+                    let sb_text = format!(" ↑ {} ", pane.snapshot.display_offset);
+                    let sb_w = sb_text.len() as f32 * 7.5 + 8.0;
+                    overlay_quads.push(QuadInstance {
+                        rect: [pane.rect.x + pane.rect.w - sb_w - 8.0, pane.rect.y + 8.0, sb_w, 20.0],
+                        color: theme.accent.to_linear_array(),
+                    });
+                    let mut sbuf = Buffer::new(&mut self.font_system, Metrics::new(11.5, 16.0));
+                    sbuf.set_size(&mut self.font_system, Some(sb_w), Some(20.0));
+                    sbuf.set_text(
+                        &mut self.font_system,
+                        &sb_text,
+                        Attrs::new()
+                            .family(Family::Monospace)
+                            .color(to_glyphon_color(theme.background)),
+                        Shaping::Basic,
+                    );
+                    sbuf.shape_until_scroll(&mut self.font_system, false);
+                    overlay_buffers.push((
+                        sbuf,
+                        pane.rect.x + pane.rect.w - sb_w - 4.0,
+                        pane.rect.y + 10.0,
+                        pane.rect,
+                    ));
+                }
+
+                if let Some((_, _, shape)) = pane.snapshot.cursor {
+                    let cx = cursor_phys.x;
+                    let cy = cursor_phys.y;
+                    if config.physics_cursor {
+                        let speed = (cursor_phys.vx.powi(2) + cursor_phys.vy.powi(2)).sqrt();
+                        if speed > 12.0 {
+                            let trail_w = (self.cell_w + (cursor_phys.vx.abs() * 0.035)).min(self.cell_w * 3.5);
+                            let trail_x = if cursor_phys.vx > 0.0 {
+                                cx - (trail_w - self.cell_w)
+                            } else {
+                                cx
+                            };
+                            let mut trail_col = theme.cursor;
+                            trail_col.a = 0.28;
+                            bg_quads.push(QuadInstance {
+                                rect: [trail_x, cy + 1.0, trail_w, self.cell_h - 2.0],
+                                color: trail_col.to_linear_array(),
+                            });
+                        }
+                    }
+
+                    let (cw, ch, cy_off) = match shape {
+                        CursorShape::Beam => (2.0, self.cell_h, 0.0),
+                        CursorShape::Underline => (self.cell_w, 2.5, self.cell_h - 2.5),
+                        _ => (self.cell_w, self.cell_h, 0.0),
+                    };
+                    let mut ccol = theme.cursor;
+                    ccol.a = 0.72;
+                    bg_quads.push(QuadInstance {
+                        rect: [cx, cy + cy_off, cw, ch],
+                        color: ccol.to_linear_array(),
+                    });
+                }
+            }
+        }
+
+        // Top Tab Bar + Shader/Theme HUD badge
+        let sw = self.surface_config.width as f32;
+        overlay_quads.push(QuadInstance {
+            rect: [0.0, 0.0, sw, TAB_BAR_H],
+            color: Rgba::from_u8(10, 8, 18, 235).to_linear_array(),
+        });
+        overlay_quads.push(QuadInstance {
+            rect: [0.0, TAB_BAR_H - 1.0, sw, 1.0],
+            color: theme.border_inactive.to_linear_array(),
+        });
+
+        let mut tab_x = 8.0;
+        let max_tab_x = (sw - 340.0).max(200.0);
+        self.last_tab_rects.clear();
+        for (idx, tab) in tabs.iter().enumerate() {
+            let label = format!(" {} {} ", idx + 1, tab.title);
+            let tw = (label.len() as f32 * 7.8 + 18.0).clamp(90.0, 200.0);
+            if tab_x + tw > max_tab_x {
+                break;
+            }
+            let tab_rect = Rect {
+                x: tab_x,
+                y: 3.0,
+                w: tw,
+                h: TAB_BAR_H - 4.0,
+            };
+            self.last_tab_rects.push(tab_rect);
+            let bg_col = if tab.active {
+                Rgba::from_u8(28, 20, 48, 245)
+            } else {
+                Rgba::from_u8(16, 12, 28, 210)
+            };
+            overlay_quads.push(QuadInstance {
+                rect: [tab_x, 3.0, tw, TAB_BAR_H - 4.0],
+                color: bg_col.to_linear_array(),
+            });
+            if tab.active {
+                overlay_quads.push(QuadInstance {
+                    rect: [tab_x, TAB_BAR_H - 2.5, tw, 2.5],
+                    color: theme.accent.to_linear_array(),
+                });
+            }
+            let dot_col = match tab.status {
+                BlockStatus::Prompting => theme.accent,
+                BlockStatus::Running => theme.block_running,
+                BlockStatus::Finished(0) => theme.block_success,
+                BlockStatus::Finished(_) => theme.block_error,
+            };
+            overlay_quads.push(QuadInstance {
+                rect: [tab_x + 7.0, 11.5, 6.0, 6.0],
+                color: dot_col.to_linear_array(),
+            });
+
+            let mut tbuf = Buffer::new(&mut self.font_system, Metrics::new(12.0, 18.0));
+            tbuf.set_size(&mut self.font_system, Some(tw - 18.0), Some(20.0));
+            tbuf.set_text(
+                &mut self.font_system,
+                &label,
+                Attrs::new().family(Family::Monospace).color(to_glyphon_color(
+                    if tab.active {
+                        theme.foreground
+                    } else {
+                        theme.ansi[8]
+                    },
+                )),
+                Shaping::Basic,
+            );
+            tbuf.shape_until_scroll(&mut self.font_system, false);
+            overlay_buffers.push((
+                tbuf,
+                tab_x + 14.0,
+                6.0,
+                Rect {
+                    x: tab_x,
+                    y: 3.0,
+                    w: tw,
+                    h: TAB_BAR_H - 4.0,
+                },
+            ));
+            tab_x += tw + 4.0;
+        }
+
+        // '+' New Tab button
+        self.last_new_tab_rect = if tab_x + 28.0 <= max_tab_x + 28.0 {
+            let plus_rect = Rect {
+                x: tab_x,
+                y: 4.0,
+                w: 24.0,
+                h: 22.0,
+            };
+            overlay_quads.push(QuadInstance {
+                rect: [plus_rect.x, plus_rect.y, plus_rect.w, plus_rect.h],
+                color: Rgba::from_u8(24, 20, 40, 210).to_linear_array(),
+            });
+            let mut pbuf = Buffer::new(&mut self.font_system, Metrics::new(14.0, 18.0));
+            pbuf.set_size(&mut self.font_system, Some(24.0), Some(20.0));
+            pbuf.set_text(
+                &mut self.font_system,
+                " +",
+                Attrs::new()
+                    .family(Family::Monospace)
+                    .color(to_glyphon_color(theme.accent)),
+                Shaping::Basic,
+            );
+            pbuf.shape_until_scroll(&mut self.font_system, false);
+            overlay_buffers.push((pbuf, plus_rect.x + 2.0, plus_rect.y + 2.0, plus_rect));
+            Some(plus_rect)
+        } else {
+            None
+        };
+
+        let hud_text = format!(
+            " {}  |  {}  |  Ctrl+Shift+P ",
+            config.shader.label(),
+            theme.name
+        );
+        let hud_w = (hud_text.len() as f32 * 7.6).min((sw - 20.0).max(120.0));
+        let hud_x = (sw - hud_w - 8.0).max(8.0);
+        let hud_y = 4.0;
+        overlay_quads.push(QuadInstance {
+            rect: [hud_x, hud_y, hud_w, 22.0],
+            color: Rgba::from_u8(20, 15, 36, 230).to_linear_array(),
+        });
+        let mut hud_buf = Buffer::new(&mut self.font_system, Metrics::new(11.5, 18.0));
+        hud_buf.set_size(&mut self.font_system, Some(hud_w), Some(22.0));
+        hud_buf.set_text(
+            &mut self.font_system,
+            &hud_text,
+            Attrs::new()
+                .family(Family::Monospace)
+                .color(to_glyphon_color(theme.accent)),
+            Shaping::Basic,
+        );
+        hud_buf.shape_until_scroll(&mut self.font_system, false);
+        overlay_buffers.push((
+            hud_buf,
+            hud_x + 4.0,
+            hud_y + 2.0,
+            Rect {
+                x: hud_x,
+                y: hud_y,
+                w: hud_w,
+                h: 22.0,
+            },
+        ));
+
+        // Command Palette Overlay (Ctrl+Shift+P)
+        if palette.open {
+            let sw = self.surface_config.width as f32;
+            let sh = self.surface_config.height as f32;
+            let pw = (sw * 0.56).clamp(380.0, 680.0);
+            let items = palette.filtered();
+            let visible_count = items.len().min(9);
+            let ph = 64.0 + visible_count as f32 * 34.0;
+            let px = (sw - pw) * 0.5;
+            let py = (sh * 0.14).max(32.0);
+
+            // Dim backdrop
+            overlay_quads.push(QuadInstance {
+                rect: [0.0, 0.0, sw, sh],
+                color: Rgba::from_u8(6, 8, 14, 150).to_linear_array(),
+            });
+            // Border + Panel
+            overlay_quads.push(QuadInstance {
+                rect: [px - 1.5, py - 1.5, pw + 3.0, ph + 3.0],
+                color: theme.accent.to_linear_array(),
+            });
+            overlay_quads.push(QuadInstance {
+                rect: [px, py, pw, ph],
+                color: Rgba::from_u8(16, 19, 29, 250).to_linear_array(),
+            });
+            // Search input box
+            overlay_quads.push(QuadInstance {
+                rect: [px + 12.0, py + 12.0, pw - 24.0, 34.0],
+                color: Rgba::from_u8(26, 30, 44, 255).to_linear_array(),
+            });
+
+            let mut search_buf = Buffer::new(&mut self.font_system, Metrics::new(14.0, 20.0));
+            search_buf.set_size(&mut self.font_system, Some(pw - 36.0), Some(30.0));
+            let prompt_str = if palette.query.is_empty() {
+                "> Type a command, theme, or shader...".to_string()
+            } else {
+                format!("> {}", palette.query)
+            };
+            let prompt_col = if palette.query.is_empty() {
+                theme.ansi[8]
+            } else {
+                theme.foreground
+            };
+            search_buf.set_text(
+                &mut self.font_system,
+                &prompt_str,
+                Attrs::new()
+                    .family(Family::Monospace)
+                    .color(to_glyphon_color(prompt_col)),
+                Shaping::Basic,
+            );
+            search_buf.shape_until_scroll(&mut self.font_system, false);
+            overlay_buffers.push((
+                search_buf,
+                px + 20.0,
+                py + 19.0,
+                Rect {
+                    x: px,
+                    y: py,
+                    w: pw,
+                    h: ph,
+                },
+            ));
+
+            for (idx, item) in items.iter().take(9).enumerate() {
+                let iy = py + 56.0 + idx as f32 * 34.0;
+                if idx == palette.selected {
+                    overlay_quads.push(QuadInstance {
+                        rect: [px + 10.0, iy, pw - 20.0, 30.0],
+                        color: Rgba::from_u8(46, 58, 92, 230).to_linear_array(),
+                    });
+                }
+                let mut row_buf = Buffer::new(&mut self.font_system, Metrics::new(13.0, 18.0));
+                row_buf.set_size(&mut self.font_system, Some(pw - 36.0), Some(28.0));
+                let title_col = if idx == palette.selected {
+                    theme.accent
+                } else {
+                    theme.foreground
+                };
+                row_buf.set_rich_text(
+                    &mut self.font_system,
+                    [
+                        (
+                            item.title,
+                            Attrs::new()
+                                .family(Family::Monospace)
+                                .color(to_glyphon_color(title_col)),
+                        ),
+                        (
+                            "  —  ",
+                            Attrs::new()
+                                .family(Family::Monospace)
+                                .color(to_glyphon_color(theme.ansi[8])),
+                        ),
+                        (
+                            item.subtitle,
+                            Attrs::new()
+                                .family(Family::Monospace)
+                                .color(to_glyphon_color(theme.ansi[8])),
+                        ),
+                    ],
+                    Attrs::new().family(Family::Monospace),
+                    Shaping::Basic,
+                );
+                row_buf.shape_until_scroll(&mut self.font_system, false);
+                overlay_buffers.push((
+                    row_buf,
+                    px + 20.0,
+                    iy + 6.0,
+                    Rect {
+                        x: px,
+                        y: py,
+                        w: pw,
+                        h: ph,
+                    },
+                ));
+            }
+        }
+
+        // Fuzzy Scrollback Search Overlay (Ctrl+Shift+F)
+        if search.open {
+            let sw = self.surface_config.width as f32;
+            let sh = self.surface_config.height as f32;
+            let pw = (sw * 0.68).clamp(420.0, 820.0);
+            let items = search.filtered();
+            let visible_count = items.len().min(10);
+            let ph = 64.0 + visible_count as f32 * 30.0;
+            let px = (sw - pw) * 0.5;
+            let py = (sh * 0.14).max(38.0);
+
+            overlay_quads.push(QuadInstance {
+                rect: [0.0, 0.0, sw, sh],
+                color: Rgba::from_u8(6, 6, 14, 150).to_linear_array(),
+            });
+            overlay_quads.push(QuadInstance {
+                rect: [px - 1.5, py - 1.5, pw + 3.0, ph + 3.0],
+                color: theme.cursor.to_linear_array(),
+            });
+            overlay_quads.push(QuadInstance {
+                rect: [px, py, pw, ph],
+                color: Rgba::from_u8(16, 14, 28, 250).to_linear_array(),
+            });
+            overlay_quads.push(QuadInstance {
+                rect: [px + 12.0, py + 12.0, pw - 24.0, 34.0],
+                color: Rgba::from_u8(26, 22, 44, 255).to_linear_array(),
+            });
+
+            let mut search_buf = Buffer::new(&mut self.font_system, Metrics::new(14.0, 20.0));
+            search_buf.set_size(&mut self.font_system, Some(pw - 36.0), Some(30.0));
+            let prompt_str = if search.query.is_empty() {
+                "🔍 Fuzzy search scrollback & history... (Enter: jump, Tab: paste)".to_string()
+            } else {
+                format!("🔍 {}", search.query)
+            };
+            search_buf.set_text(
+                &mut self.font_system,
+                &prompt_str,
+                Attrs::new()
+                    .family(Family::Monospace)
+                    .color(to_glyphon_color(if search.query.is_empty() {
+                        theme.ansi[8]
+                    } else {
+                        theme.foreground
+                    })),
+                Shaping::Basic,
+            );
+            search_buf.shape_until_scroll(&mut self.font_system, false);
+            overlay_buffers.push((
+                search_buf,
+                px + 20.0,
+                py + 19.0,
+                Rect {
+                    x: px,
+                    y: py,
+                    w: pw,
+                    h: ph,
+                },
+            ));
+
+            for (idx, entry) in items.iter().take(10).enumerate() {
+                let iy = py + 54.0 + idx as f32 * 30.0;
+                if idx == search.selected {
+                    overlay_quads.push(QuadInstance {
+                        rect: [px + 10.0, iy, pw - 20.0, 26.0],
+                        color: Rgba::from_u8(54, 34, 88, 230).to_linear_array(),
+                    });
+                }
+                let mut row_buf = Buffer::new(&mut self.font_system, Metrics::new(12.5, 18.0));
+                row_buf.set_size(&mut self.font_system, Some(pw - 36.0), Some(24.0));
+                row_buf.set_text(
+                    &mut self.font_system,
+                    &entry.text,
+                    Attrs::new().family(Family::Monospace).color(to_glyphon_color(
+                        if idx == search.selected {
+                            theme.cursor
+                        } else {
+                            theme.foreground
+                        },
+                    )),
+                    Shaping::Basic,
+                );
+                row_buf.shape_until_scroll(&mut self.font_system, false);
+                overlay_buffers.push((
+                    row_buf,
+                    px + 20.0,
+                    iy + 4.0,
+                    Rect {
+                        x: px,
+                        y: py,
+                        w: pw,
+                        h: ph,
+                    },
+                ));
+            }
+        }
+
+        // Smart Package Install Overlay (Ctrl+Shift+I)
+        if smart_install.open {
+            let sw = self.surface_config.width as f32;
+            let sh = self.surface_config.height as f32;
+            let pw = (sw * 0.54).clamp(380.0, 640.0);
+            let ph = 92.0;
+            let px = (sw - pw) * 0.5;
+            let py = (sh * 0.18).max(44.0);
+
+            overlay_quads.push(QuadInstance {
+                rect: [0.0, 0.0, sw, sh],
+                color: Rgba::from_u8(6, 6, 14, 150).to_linear_array(),
+            });
+            overlay_quads.push(QuadInstance {
+                rect: [px - 1.5, py - 1.5, pw + 3.0, ph + 3.0],
+                color: theme.block_success.to_linear_array(),
+            });
+            overlay_quads.push(QuadInstance {
+                rect: [px, py, pw, ph],
+                color: Rgba::from_u8(16, 14, 28, 250).to_linear_array(),
+            });
+            overlay_quads.push(QuadInstance {
+                rect: [px + 12.0, py + 12.0, pw - 24.0, 34.0],
+                color: Rgba::from_u8(26, 22, 44, 255).to_linear_array(),
+            });
+
+            let mut pkg_buf = Buffer::new(&mut self.font_system, Metrics::new(14.0, 20.0));
+            pkg_buf.set_size(&mut self.font_system, Some(pw - 36.0), Some(30.0));
+            let prompt_str = if smart_install.query.is_empty() {
+                "📦 Type package/tool name (e.g. ripgrep, bat, jq)...".to_string()
+            } else {
+                format!("📦 install & add to PATH: {}", smart_install.query)
+            };
+            pkg_buf.set_text(
+                &mut self.font_system,
+                &prompt_str,
+                Attrs::new()
+                    .family(Family::Monospace)
+                    .color(to_glyphon_color(if smart_install.query.is_empty() {
+                        theme.ansi[8]
+                    } else {
+                        theme.foreground
+                    })),
+                Shaping::Basic,
+            );
+            pkg_buf.shape_until_scroll(&mut self.font_system, false);
+            overlay_buffers.push((
+                pkg_buf,
+                px + 20.0,
+                py + 19.0,
+                Rect {
+                    x: px,
+                    y: py,
+                    w: pw,
+                    h: ph,
+                },
+            ));
+
+            let mut hint_buf = Buffer::new(&mut self.font_system, Metrics::new(11.5, 16.0));
+            hint_buf.set_size(&mut self.font_system, Some(pw - 36.0), Some(24.0));
+            hint_buf.set_text(
+                &mut self.font_system,
+                "Uses yay / pacman / apt / cargo / uv / npm & exports ~/.local/bin + ~/.cargo/bin",
+                Attrs::new()
+                    .family(Family::Monospace)
+                    .color(to_glyphon_color(theme.ansi[8])),
+                Shaping::Basic,
+            );
+            hint_buf.shape_until_scroll(&mut self.font_system, false);
+            overlay_buffers.push((
+                hint_buf,
+                px + 16.0,
+                py + 58.0,
+                Rect {
+                    x: px,
+                    y: py,
+                    w: pw,
+                    h: ph,
+                },
+            ));
+        }
+
+        // Spatial Workspace Overview (Ctrl+Shift+Space)
+        self.last_overview_rects.clear();
+        if let Some(cards) = overview_cards {
+            let sw = self.surface_config.width as f32;
+            let sh = self.surface_config.height as f32;
+            overlay_quads.push(QuadInstance {
+                rect: [0.0, TAB_BAR_H, sw, (sh - TAB_BAR_H).max(1.0)],
+                color: Rgba::from_u8(8, 7, 14, 232).to_linear_array(),
+            });
+
+            let cols = if cards.len() <= 1 {
+                1
+            } else if cards.len() <= 4 {
+                2
+            } else {
+                3
+            };
+            let rows = cards.len().div_ceil(cols).max(1);
+            let pad = 22.0;
+            let card_w = ((sw - pad * (cols as f32 + 1.0)) / cols as f32).max(160.0);
+            let card_h = (((sh - TAB_BAR_H) - pad * (rows as f32 + 1.0)) / rows as f32).max(120.0);
+
+            for (i, card) in cards.iter().enumerate() {
+                let col = i % cols;
+                let row = i / cols;
+                let cx = pad + col as f32 * (card_w + pad);
+                let cy = TAB_BAR_H + pad + row as f32 * (card_h + pad);
+                let crect = Rect {
+                    x: cx,
+                    y: cy,
+                    w: card_w,
+                    h: card_h,
+                };
+                self.last_overview_rects.push((card.tab_idx, crect));
+
+                let border = if card.active {
+                    theme.accent
+                } else {
+                    theme.border_inactive
+                };
+                overlay_quads.push(QuadInstance {
+                    rect: [cx - 1.5, cy - 1.5, card_w + 3.0, card_h + 3.0],
+                    color: border.to_linear_array(),
+                });
+                overlay_quads.push(QuadInstance {
+                    rect: [cx, cy, card_w, card_h],
+                    color: theme.background.to_linear_array(),
+                });
+
+                let dot = match card.status {
+                    BlockStatus::Prompting => theme.accent,
+                    BlockStatus::Running => theme.block_running,
+                    BlockStatus::Finished(0) => theme.block_success,
+                    BlockStatus::Finished(_) => theme.block_error,
+                };
+                overlay_quads.push(QuadInstance {
+                    rect: [cx + 12.0, cy + 14.0, 8.0, 8.0],
+                    color: dot.to_linear_array(),
+                });
+
+                let mut title_buf = Buffer::new(&mut self.font_system, Metrics::new(14.0, 20.0));
+                title_buf.set_size(&mut self.font_system, Some(card_w - 38.0), Some(24.0));
+                title_buf.set_text(
+                    &mut self.font_system,
+                    &format!("{}  {}", card.tab_idx + 1, card.title),
+                    Attrs::new()
+                        .family(Family::Monospace)
+                        .weight(Weight::BOLD)
+                        .color(to_glyphon_color(theme.foreground)),
+                    Shaping::Basic,
+                );
+                title_buf.shape_until_scroll(&mut self.font_system, false);
+                overlay_buffers.push((title_buf, cx + 28.0, cy + 8.0, crect));
+
+                let preview = card.preview_lines.join("\n");
+                let mut pbuf = Buffer::new(&mut self.font_system, Metrics::new(11.5, 16.0));
+                pbuf.set_size(&mut self.font_system, Some(card_w - 24.0), Some(card_h - 46.0));
+                pbuf.set_text(
+                    &mut self.font_system,
+                    &preview,
+                    Attrs::new()
+                        .family(Family::Monospace)
+                        .color(to_glyphon_color(theme.ansi[7])),
+                    Shaping::Basic,
+                );
+                pbuf.shape_until_scroll(&mut self.font_system, false);
+                overlay_buffers.push((pbuf, cx + 12.0, cy + 36.0, crect));
+            }
+        }
+
+        // Fading Toast HUD (bottom-right)
+        if let Some((msg, alpha)) = toast {
+            let sw = self.surface_config.width as f32;
+            let sh = self.surface_config.height as f32;
+            let tw = (msg.len() as f32 * 8.0 + 24.0).clamp(140.0, 420.0);
+            let th = 28.0;
+            let tx = (sw - tw - 16.0).max(12.0);
+            let ty = (sh - th - 16.0).max(TAB_BAR_H + 8.0);
+            let mut border = theme.accent;
+            border.a *= alpha;
+            let mut bg = Rgba::from_u8(16, 14, 28, 240);
+            bg.a *= alpha;
+            let mut fg = theme.foreground;
+            fg.a *= alpha;
+
+            overlay_quads.push(QuadInstance {
+                rect: [tx - 1.0, ty - 1.0, tw + 2.0, th + 2.0],
+                color: border.to_linear_array(),
+            });
+            overlay_quads.push(QuadInstance {
+                rect: [tx, ty, tw, th],
+                color: bg.to_linear_array(),
+            });
+            let mut tbuf = Buffer::new(&mut self.font_system, Metrics::new(12.5, 18.0));
+            tbuf.set_size(&mut self.font_system, Some(tw - 16.0), Some(22.0));
+            tbuf.set_text(
+                &mut self.font_system,
+                msg,
+                Attrs::new()
+                    .family(Family::Monospace)
+                    .color(to_glyphon_color(fg)),
+                Shaping::Basic,
+            );
+            tbuf.shape_until_scroll(&mut self.font_system, false);
+            overlay_buffers.push((
+                tbuf,
+                tx + 10.0,
+                ty + 5.0,
+                Rect {
+                    x: tx,
+                    y: ty,
+                    w: tw,
+                    h: th,
+                },
+            ));
+        }
+
+        // Prepare glyphon text areas
+        let term_areas: Vec<TextArea> = term_buffers
+            .iter()
+            .map(|(buf, left, top, rect)| TextArea {
+                buffer: buf,
+                left: *left,
+                top: *top,
+                scale: 1.0,
+                bounds: TextBounds {
+                    left: rect.x as i32,
+                    top: rect.y as i32,
+                    right: (rect.x + rect.w) as i32,
+                    bottom: (rect.y + rect.h) as i32,
+                },
+                default_color: to_glyphon_color(theme.foreground),
+                custom_glyphs: &[],
+            })
+            .collect();
+
+        let _ = self.text_renderer.prepare(
+            &self.device,
+            &self.queue,
+            &mut self.font_system,
+            &mut self.atlas,
+            &self.viewport,
+            term_areas,
+            &mut self.swash_cache,
+        );
+
+        let overlay_areas: Vec<TextArea> = overlay_buffers
+            .iter()
+            .map(|(buf, left, top, rect)| TextArea {
+                buffer: buf,
+                left: *left,
+                top: *top,
+                scale: 1.0,
+                bounds: TextBounds {
+                    left: rect.x as i32,
+                    top: rect.y as i32,
+                    right: (rect.x + rect.w) as i32,
+                    bottom: (rect.y + rect.h) as i32,
+                },
+                default_color: to_glyphon_color(theme.foreground),
+                custom_glyphs: &[],
+            })
+            .collect();
+
+        let _ = self.overlay_text_renderer.prepare(
+            &self.device,
+            &self.queue,
+            &mut self.font_system,
+            &mut self.overlay_atlas,
+            &self.viewport,
+            overlay_areas,
+            &mut self.swash_cache,
+        );
+
+        let bg_inst_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("bg-quads"),
+                contents: bytemuck::cast_slice(&bg_quads),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+        let overlay_inst_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("overlay-quads"),
+                contents: bytemuck::cast_slice(&overlay_quads),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("steezy-encoder"),
+            });
+
+        // Pass 1a: Backgrounds + Terminal Text -> scene_view
+        let clear_lin = theme.background.to_linear_array();
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("scene-pass-1a"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.scene_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: clear_lin[0] as f64,
+                            g: clear_lin[1] as f64,
+                            b: clear_lin[2] as f64,
+                            a: clear_lin[3] as f64,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+
+            if !bg_quads.is_empty() {
+                pass.set_pipeline(&self.quad_pipeline);
+                pass.set_bind_group(0, &self.screen_bind_group, &[]);
+                pass.set_vertex_buffer(0, self.quad_vertex_buf.slice(..));
+                pass.set_vertex_buffer(1, bg_inst_buf.slice(..));
+                pass.draw(0..6, 0..bg_quads.len() as u32);
+            }
+
+            if !image_draws.is_empty() {
+                pass.set_pipeline(&self.image_pipeline);
+                for bg in &image_draws {
+                    pass.set_bind_group(0, bg, &[]);
+                    pass.draw(0..6, 0..1);
+                }
+            }
+
+            let _ = self
+                .text_renderer
+                .render(&self.atlas, &self.viewport, &mut pass);
+        }
+
+        // Pass 1b: HUD & Command Palette Overlay -> scene_view
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("scene-pass-1b"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.scene_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+
+            if !overlay_quads.is_empty() {
+                pass.set_pipeline(&self.quad_pipeline);
+                pass.set_bind_group(0, &self.screen_bind_group, &[]);
+                pass.set_vertex_buffer(0, self.quad_vertex_buf.slice(..));
+                pass.set_vertex_buffer(1, overlay_inst_buf.slice(..));
+                pass.draw(0..6, 0..overlay_quads.len() as u32);
+            }
+
+            let _ = self
+                .overlay_text_renderer
+                .render(&self.overlay_atlas, &self.viewport, &mut pass);
+        }
+
+        // Pass 2: Post-process WGSL shader -> swapchain
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("post-process-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &swap_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+
+            let pipeline = self
+                .post_pipelines
+                .get(&config.shader)
+                .or_else(|| self.post_pipelines.get(&ShaderPreset::Clean))
+                .expect("post pipeline exists");
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &self.post_bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+
+        self.queue.submit(Some(encoder.finish()));
+        frame.present();
+        self.atlas.trim();
+        self.overlay_atlas.trim();
+    }
+}
+
+fn create_scene_texture(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("scene-texture"),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view)
+}
+
+fn create_post_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    scene_view: &wgpu::TextureView,
+    scene_sampler: &wgpu::Sampler,
+    uniform_buf: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("post-bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(scene_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(scene_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: uniform_buf.as_entire_binding(),
+            },
+        ],
+    })
+}
+
+fn to_glyphon_color(c: Rgba) -> GlyphonColor {
+    GlyphonColor::rgba(
+        (c.r * 255.0).round() as u8,
+        (c.g * 255.0).round() as u8,
+        (c.b * 255.0).round() as u8,
+        (c.a * 255.0).round() as u8,
+    )
+}
+
+fn block_element_rect(ch: char, x: f32, y: f32, w: f32, h: f32) -> Option<(f32, f32, f32, f32, f32)> {
+    match ch {
+        '▀' => Some((x, y, w, h * 0.5, 1.0)),
+        '▄' => Some((x, y + h * 0.5, w, h * 0.5, 1.0)),
+        '█' => Some((x, y, w, h, 1.0)),
+        '▌' => Some((x, y, w * 0.5, h, 1.0)),
+        '▐' => Some((x + w * 0.5, y, w * 0.5, h, 1.0)),
+        '░' => Some((x, y, w, h, 0.25)),
+        '▒' => Some((x, y, w, h, 0.50)),
+        '▓' => Some((x, y, w, h, 0.75)),
+        _ => None,
+    }
+}
+
+/// Draw crisp GPU-native box-drawing lines so TUI borders (`btop`, `lazygit`, `tmux`) have zero gaps.
+fn emit_box_drawing_quads(
+    ch: char,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    color: [f32; 4],
+    out: &mut Vec<QuadInstance>,
+) -> bool {
+    // (left, right, up, down, thickness)
+    let (l, r, u, d, t) = match ch {
+        '─' => (true, true, false, false, 1.5),
+        '━' => (true, true, false, false, 3.0),
+        '│' => (false, false, true, true, 1.5),
+        '┃' => (false, false, true, true, 3.0),
+        '┌' | '╭' => (false, true, false, true, 1.5),
+        '┏' => (false, true, false, true, 3.0),
+        '┐' | '╮' => (true, false, false, true, 1.5),
+        '┓' => (true, false, false, true, 3.0),
+        '└' | '╰' => (false, true, true, false, 1.5),
+        '┗' => (false, true, true, false, 3.0),
+        '┘' | '╯' => (true, false, true, false, 1.5),
+        '┛' => (true, false, true, false, 3.0),
+        '├' => (false, true, true, true, 1.5),
+        '┣' => (false, true, true, true, 3.0),
+        '┤' => (true, false, true, true, 1.5),
+        '┫' => (true, false, true, true, 3.0),
+        '┬' => (true, true, false, true, 1.5),
+        '┳' => (true, true, false, true, 3.0),
+        '┴' => (true, true, true, false, 1.5),
+        '┻' => (true, true, true, false, 3.0),
+        '┼' => (true, true, true, true, 1.5),
+        '╋' => (true, true, true, true, 3.0),
+        _ => return false,
+    };
+
+    let cx = x + (w - t) * 0.5;
+    let cy = y + (h - t) * 0.5;
+    if l {
+        out.push(QuadInstance {
+            rect: [x, cy, cx + t - x, t],
+            color,
+        });
+    }
+    if r {
+        out.push(QuadInstance {
+            rect: [cx, cy, x + w - cx, t],
+            color,
+        });
+    }
+    if u {
+        out.push(QuadInstance {
+            rect: [cx, y, t, cy + t - y],
+            color,
+        });
+    }
+    if d {
+        out.push(QuadInstance {
+            rect: [cx, cy, t, y + h - cy],
+            color,
+        });
+    }
+    true
+}
+
+fn find_custom_font_for_char(
+    font_system: &mut FontSystem,
+    faces: &[(fontdb::ID, String)],
+    ch: char,
+) -> Option<usize> {
+    for (idx, (id, _)) in faces.iter().enumerate() {
+        if let Some(font) = font_system.get_font(*id) {
+            if font.as_swash().charmap().map(ch) != 0 {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+fn measure_cell(
+    font_system: &mut FontSystem,
+    family_name: &str,
+    font_size: f32,
+    line_height: f32,
+) -> (f32, f32) {
+    let ch = (font_size * line_height).ceil();
+    let mut buf = Buffer::new(font_system, Metrics::new(font_size, ch));
+    let fam = if family_name == "monospace" {
+        Family::Monospace
+    } else {
+        Family::Name(family_name)
+    };
+    buf.set_text(
+        font_system,
+        "MMMMMMMMMM",
+        Attrs::new().family(fam),
+        Shaping::Advanced,
+    );
+    buf.shape_until_scroll(font_system, false);
+    let cw = buf
+        .layout_runs()
+        .next()
+        .map(|r| r.line_w / 10.0)
+        .filter(|w| *w > 1.0)
+        .unwrap_or(font_size * 0.6);
+    (cw, ch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn post_uniforms_matches_wgsl_alignment() {
+        assert_eq!(std::mem::size_of::<PostUniforms>(), 48);
+    }
+
+    #[test]
+    fn physics_cursor_converges_to_target() {
+        let mut c = PhysicsCursor::default();
+        c.step(0.0, 0.0, 0.016, true);
+        for _ in 0..120 {
+            c.step(100.0, 50.0, 0.016, true);
+        }
+        assert!((c.x - 100.0).abs() < 0.5);
+        assert!((c.y - 50.0).abs() < 0.5);
+    }
+}

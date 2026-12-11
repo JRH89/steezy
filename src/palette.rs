@@ -1,0 +1,302 @@
+use crate::config::ShaderPreset;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaletteAction {
+    NewTab,
+    NextTab,
+    ToggleOverview,
+    SplitHorizontal,
+    SplitVertical,
+    ClosePane,
+    NextPane,
+    OpenFuzzySearch,
+    OpenSmartInstall,
+    EnableAutoInstallHook,
+    CopyLastBlock,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    CycleShader,
+    LoadCustomShader,
+    SetShader(ShaderPreset),
+    SetTheme(&'static str),
+    TogglePhysicsCursor,
+    ToggleCommandBlocks,
+    ReloadConfig,
+    CopySelection,
+    PasteClipboard,
+}
+
+#[derive(Debug, Clone)]
+pub struct PaletteItem {
+    pub title: &'static str,
+    pub subtitle: &'static str,
+    pub action: PaletteAction,
+}
+
+pub struct CommandPalette {
+    pub open: bool,
+    pub query: String,
+    pub selected: usize,
+    items: Vec<PaletteItem>,
+}
+
+impl Default for CommandPalette {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CommandPalette {
+    pub fn new() -> Self {
+        Self {
+            open: false,
+            query: String::new(),
+            selected: 0,
+            items: vec![
+                PaletteItem {
+                    title: "Search: Fuzzy Scrollback & History",
+                    subtitle: "Ctrl+Shift+F",
+                    action: PaletteAction::OpenFuzzySearch,
+                },
+                PaletteItem {
+                    title: "Package: Smart Install & Add to PATH",
+                    subtitle: "Ctrl+Shift+I",
+                    action: PaletteAction::OpenSmartInstall,
+                },
+                PaletteItem {
+                    title: "Shell: Enable Auto-Install on Missing Command",
+                    subtitle: "Inject command_not_found_handle in pane",
+                    action: PaletteAction::EnableAutoInstallHook,
+                },
+                PaletteItem {
+                    title: "Tab: New Tab",
+                    subtitle: "Ctrl+Shift+T",
+                    action: PaletteAction::NewTab,
+                },
+                PaletteItem {
+                    title: "Tab: Next Tab",
+                    subtitle: "Ctrl+Shift+Tab",
+                    action: PaletteAction::NextTab,
+                },
+                PaletteItem {
+                    title: "Workspace: Spatial Overview (All Tabs & Panes)",
+                    subtitle: "Ctrl+Shift+Space",
+                    action: PaletteAction::ToggleOverview,
+                },
+                PaletteItem {
+                    title: "Block: Copy Last Command Output",
+                    subtitle: "Ctrl+Shift+B",
+                    action: PaletteAction::CopyLastBlock,
+                },
+                PaletteItem {
+                    title: "View: Zoom In",
+                    subtitle: "Ctrl+=",
+                    action: PaletteAction::ZoomIn,
+                },
+                PaletteItem {
+                    title: "View: Zoom Out",
+                    subtitle: "Ctrl+-",
+                    action: PaletteAction::ZoomOut,
+                },
+                PaletteItem {
+                    title: "View: Reset Zoom",
+                    subtitle: "Ctrl+0",
+                    action: PaletteAction::ZoomReset,
+                },
+                PaletteItem {
+                    title: "Shader: Load ~/.config/steezy/shaders/custom.wgsl",
+                    subtitle: "Hot-reload custom WGSL post shader",
+                    action: PaletteAction::LoadCustomShader,
+                },
+                PaletteItem {
+                    title: "Shader: Cycle Post-Process Preset",
+                    subtitle: "Ctrl+Shift+S",
+                    action: PaletteAction::CycleShader,
+                },
+                PaletteItem {
+                    title: "Shader: Clean",
+                    subtitle: "Crisp GPU text + subtle cursor glow",
+                    action: PaletteAction::SetShader(ShaderPreset::Clean),
+                },
+                PaletteItem {
+                    title: "Shader: CRT Phosphor",
+                    subtitle: "Scanlines, curvature & chromatic aberration",
+                    action: PaletteAction::SetShader(ShaderPreset::Crt),
+                },
+                PaletteItem {
+                    title: "Shader: Neon Bloom",
+                    subtitle: "Soft phosphor glow + reactive cursor aura",
+                    action: PaletteAction::SetShader(ShaderPreset::NeonBloom),
+                },
+                PaletteItem {
+                    title: "Shader: Cyber Pulse",
+                    subtitle: "Reactive keystroke & exit-code vignette",
+                    action: PaletteAction::SetShader(ShaderPreset::CyberPulse),
+                },
+                PaletteItem {
+                    title: "Theme: Steezy Vice",
+                    subtitle: "90s chrome cyan, subtle rose & obsidian",
+                    action: PaletteAction::SetTheme("Steezy Vice"),
+                },
+                PaletteItem {
+                    title: "Theme: Steezy Dark",
+                    subtitle: "Electric cyan & midnight slate",
+                    action: PaletteAction::SetTheme("Steezy Dark"),
+                },
+                PaletteItem {
+                    title: "Theme: Tokyo Night",
+                    subtitle: "Deep indigo & neon blue/violet",
+                    action: PaletteAction::SetTheme("Tokyo Night"),
+                },
+                PaletteItem {
+                    title: "Theme: Catppuccin Mocha",
+                    subtitle: "Warm pastel dark",
+                    action: PaletteAction::SetTheme("Catppuccin Mocha"),
+                },
+                PaletteItem {
+                    title: "Theme: Gruvbox Dark",
+                    subtitle: "Retro warm amber & olive",
+                    action: PaletteAction::SetTheme("Gruvbox Dark"),
+                },
+                PaletteItem {
+                    title: "Pane: Split Horizontal",
+                    subtitle: "Ctrl+Shift+D",
+                    action: PaletteAction::SplitHorizontal,
+                },
+                PaletteItem {
+                    title: "Pane: Split Vertical",
+                    subtitle: "Ctrl+Shift+E",
+                    action: PaletteAction::SplitVertical,
+                },
+                PaletteItem {
+                    title: "Pane: Focus Next",
+                    subtitle: "Ctrl+Shift+]",
+                    action: PaletteAction::NextPane,
+                },
+                PaletteItem {
+                    title: "Pane: Close Current",
+                    subtitle: "Ctrl+Shift+W",
+                    action: PaletteAction::ClosePane,
+                },
+                PaletteItem {
+                    title: "Toggle Physics Cursor Trail",
+                    subtitle: "Spring-damped velocity cursor",
+                    action: PaletteAction::TogglePhysicsCursor,
+                },
+                PaletteItem {
+                    title: "Toggle Command Block Gutter",
+                    subtitle: "OSC 133 status bars",
+                    action: PaletteAction::ToggleCommandBlocks,
+                },
+                PaletteItem {
+                    title: "Clipboard: Copy",
+                    subtitle: "Ctrl+Shift+C",
+                    action: PaletteAction::CopySelection,
+                },
+                PaletteItem {
+                    title: "Clipboard: Paste",
+                    subtitle: "Ctrl+Shift+V",
+                    action: PaletteAction::PasteClipboard,
+                },
+                PaletteItem {
+                    title: "Config: Reload",
+                    subtitle: "~/.config/steezy/config.toml",
+                    action: PaletteAction::ReloadConfig,
+                },
+            ],
+        }
+    }
+
+    pub fn toggle(&mut self) {
+        self.open = !self.open;
+        if self.open {
+            self.query.clear();
+            self.selected = 0;
+        }
+    }
+
+    pub fn filtered(&self) -> Vec<&PaletteItem> {
+        let q = self.query.trim().to_lowercase();
+        if q.is_empty() {
+            return self.items.iter().collect();
+        }
+        let mut scored: Vec<(usize, &PaletteItem)> = self
+            .items
+            .iter()
+            .filter_map(|item| fuzzy_score(&q, item.title).map(|s| (s, item)))
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0));
+        scored.into_iter().map(|(_, item)| item).collect()
+    }
+
+    pub fn move_selection(&mut self, delta: isize) {
+        let len = self.filtered().len();
+        if len == 0 {
+            self.selected = 0;
+            return;
+        }
+        let next = (self.selected as isize + delta).rem_euclid(len as isize);
+        self.selected = next as usize;
+    }
+
+    pub fn confirm(&mut self) -> Option<PaletteAction> {
+        let action = self.filtered().get(self.selected).map(|i| i.action.clone());
+        self.open = false;
+        self.query.clear();
+        self.selected = 0;
+        action
+    }
+}
+
+fn fuzzy_score(query: &str, haystack: &str) -> Option<usize> {
+    let h = haystack.to_lowercase();
+    if h.contains(query) {
+        return Some(1000 + query.len() * 10);
+    }
+    let mut qi = query.chars().peekable();
+    let mut score = 0usize;
+    let mut streak = 0usize;
+    for hc in h.chars() {
+        if let Some(&qc) = qi.peek() {
+            if hc == qc {
+                qi.next();
+                streak += 1;
+                score += 10 + streak * 5;
+            } else {
+                streak = 0;
+            }
+        } else {
+            break;
+        }
+    }
+    if qi.peek().is_none() {
+        Some(score)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fuzzy_filters_shaders_and_themes() {
+        let mut p = CommandPalette::new();
+        p.query = "crt".into();
+        let res = p.filtered();
+        assert!(!res.is_empty());
+        assert_eq!(res[0].action, PaletteAction::SetShader(ShaderPreset::Crt));
+    }
+
+    #[test]
+    fn confirm_closes_palette_and_returns_action() {
+        let mut p = CommandPalette::new();
+        p.toggle();
+        p.query = "gruv".into();
+        let act = p.confirm();
+        assert_eq!(act, Some(PaletteAction::SetTheme("Gruvbox Dark")));
+        assert!(!p.open);
+    }
+}
