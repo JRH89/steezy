@@ -7,7 +7,11 @@ struct Uniforms {
     keystroke_pulse: f32,
     error_pulse: f32,
     success_pulse: f32,
-    _pad: f32,
+    fx_kind: f32,
+    fx_pulse: f32,
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
 };
 
 @group(0) @binding(0) var scene_tex: texture_2d<f32>;
@@ -46,8 +50,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let aspect = u.resolution.x / max(u.resolution.y, 1.0);
     let d = length((in.uv - u.cursor_pos) * vec2<f32>(aspect, 1.0));
     let speed = length(u.cursor_vel);
-    let cursor_glow = exp(-d * 16.0) * (0.06 + min(speed * 0.12, 0.12) + 0.06 * u.keystroke_pulse);
+    let cursor_glow = exp(-d * 16.0) * (0.06 + min(speed * 0.12, 0.12) + 0.06 * u.keystroke_pulse + 0.16 * u.fx_pulse);
+    let fx_ring = exp(-abs(edge - (1.0 - u.fx_pulse) * 1.3) * 10.0) * u.fx_pulse * 0.18;
+    var fx_col = vec3<f32>(0.45, 0.92, 1.0);
+    if (abs(u.fx_kind - 2.0) < 0.2) { fx_col = vec3<f32>(1.0, 0.22, 0.35); }
+    else if (abs(u.fx_kind - 1.0) < 0.2) { fx_col = vec3<f32>(0.25, 0.95, 0.55); }
+    else if (abs(u.fx_kind - 4.0) < 0.2) { fx_col = vec3<f32>(1.0, 0.82, 0.25); }
 
-    let final_rgb = base.rgb + key_tint + err_tint + ok_tint + vec3<f32>(0.45, 0.92, 1.0) * cursor_glow;
+    let final_rgb = base.rgb + key_tint + err_tint + ok_tint + vec3<f32>(0.45, 0.92, 1.0) * cursor_glow + fx_col * fx_ring;
     return vec4<f32>(final_rgb, base.a);
 }

@@ -7,7 +7,11 @@ struct Uniforms {
     keystroke_pulse: f32,
     error_pulse: f32,
     success_pulse: f32,
-    _pad: f32,
+    fx_kind: f32,
+    fx_pulse: f32,
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
 };
 
 @group(0) @binding(0) var scene_tex: texture_2d<f32>;
@@ -41,7 +45,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let dist_center = length(centered * vec2<f32>(aspect, 1.0));
 
     // Liquid breathing warp (subtle in center so text stays readable, stronger at edges & on keystrokes)
-    let wave_amp = (0.0014 + 0.0032 * u.keystroke_pulse + 0.004 * u.error_pulse) * (0.4 + dist_center);
+    let wave_amp = (0.0014 + 0.0032 * u.keystroke_pulse + 0.004 * u.error_pulse + 0.006 * u.fx_pulse) * (0.4 + dist_center);
     let warp = vec2<f32>(
         sin(in.uv.y * 18.0 + u.time * 2.7) * cos(in.uv.x * 11.0 - u.time * 1.9),
         cos(in.uv.x * 16.0 - u.time * 2.3) * sin(in.uv.y * 13.0 + u.time * 2.1)

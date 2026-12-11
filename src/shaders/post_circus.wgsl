@@ -7,7 +7,11 @@ struct Uniforms {
     keystroke_pulse: f32,
     error_pulse: f32,
     success_pulse: f32,
-    _pad: f32,
+    fx_kind: f32,
+    fx_pulse: f32,
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
 };
 
 @group(0) @binding(0) var scene_tex: texture_2d<f32>;
@@ -73,7 +77,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     // Cursor rainbow spotlight
     let dc = length((in.uv - u.cursor_pos) * vec2<f32>(aspect, 1.0));
-    let spot = exp(-dc * 10.0) * (0.14 + 0.20 * u.keystroke_pulse) * pal(u.time * 0.9);
+    let spot = exp(-dc * 10.0) * (0.14 + 0.20 * u.keystroke_pulse + 0.28 * u.fx_pulse) * pal(u.time * 0.9);
 
     return vec4<f32>(base.rgb + big_top + confetti + spot, base.a);
 }

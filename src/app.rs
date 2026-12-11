@@ -69,7 +69,8 @@ pub struct App {
     manual_screensaver: bool,
     shitshow_mode: bool,
     last_shitshow_swap: Instant,
-    fx_override: Option<(ShaderPreset, Instant)>,
+    fx_kind: f32,
+    fx_pulse: f32,
     typed_line: String,
     keystroke_pulse: f32,
     error_pulse: f32,
@@ -135,7 +136,8 @@ impl App {
             manual_screensaver: false,
             shitshow_mode: false,
             last_shitshow_swap: now,
-            fx_override: None,
+            fx_kind: 0.0,
+            fx_pulse: 0.0,
             typed_line: String::new(),
             keystroke_pulse: 0.0,
             error_pulse: 0.0,
@@ -990,11 +992,10 @@ impl App {
                         }
                         return;
                     }
-                    if self.config.command_fx && !self.shitshow_mode {
+                    if self.config.command_fx {
                         if let Some(burst) = match_command_fx(&word) {
-                            let until = Instant::now()
-                                + std::time::Duration::from_secs_f32(burst.duration_secs);
-                            self.fx_override = Some((burst.shader, until));
+                            self.fx_kind = burst.fx_kind;
+                            self.fx_pulse = 1.0;
                             self.error_pulse = self.error_pulse.max(burst.error_pulse);
                             self.success_pulse = self.success_pulse.max(burst.success_pulse);
                             self.show_toast(burst.toast);
@@ -1435,6 +1436,7 @@ impl ApplicationHandler<AppEvent> for App {
                 self.keystroke_pulse = (self.keystroke_pulse - dt * 4.5).max(0.0);
                 self.error_pulse = (self.error_pulse - dt * 1.8).max(0.0);
                 self.success_pulse = (self.success_pulse - dt * 2.2).max(0.0);
+                self.fx_pulse = (self.fx_pulse - dt * 0.9).max(0.0);
 
                 let area = self.content_area();
                 let focused = self.focused_pane();
@@ -1470,17 +1472,6 @@ impl ApplicationHandler<AppEvent> for App {
                     self.keystroke_pulse = 1.0;
                 }
 
-                let fx_shader_override = if let Some((sh, until)) = self.fx_override {
-                    if now < until {
-                        Some(sh)
-                    } else {
-                        self.fx_override = None;
-                        None
-                    }
-                } else {
-                    None
-                };
-
                 let screensaver_active = self.manual_screensaver
                     || (self.config.screensaver_secs > 0.0
                         && now.duration_since(self.last_activity).as_secs_f32()
@@ -1489,9 +1480,9 @@ impl ApplicationHandler<AppEvent> for App {
                 let mut animating = self.keystroke_pulse > 0.005
                     || self.error_pulse > 0.005
                     || self.success_pulse > 0.005
+                    || self.fx_pulse > 0.005
                     || screensaver_active
                     || self.shitshow_mode
-                    || fx_shader_override.is_some()
                     || matches!(
                         self.config.shader,
                         ShaderPreset::AcidTrip
@@ -1584,7 +1575,9 @@ impl ApplicationHandler<AppEvent> for App {
                     keystroke_pulse: self.keystroke_pulse,
                     error_pulse: self.error_pulse,
                     success_pulse: self.success_pulse,
-                    _pad: 0.0,
+                    fx_kind: self.fx_kind,
+                    fx_pulse: self.fx_pulse,
+                    _pad: [0.0; 3],
                 };
 
                 let overview_cards: Option<Vec<OverviewCard<'_>>> = if self.overview_open {
@@ -1722,7 +1715,6 @@ impl ApplicationHandler<AppEvent> for App {
                     &mux_badge,
                     shake_offset,
                     screensaver_active,
-                    fx_shader_override,
                     toast_view,
                     uniforms,
                 );

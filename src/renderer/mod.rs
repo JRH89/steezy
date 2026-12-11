@@ -59,7 +59,9 @@ pub struct PostUniforms {
     pub keystroke_pulse: f32,
     pub error_pulse: f32,
     pub success_pulse: f32,
-    pub _pad: f32,
+    pub fx_kind: f32,
+    pub fx_pulse: f32,
+    pub _pad: [f32; 3],
 }
 
 #[repr(C)]
@@ -448,7 +450,9 @@ impl Renderer {
                 keystroke_pulse: 0.0,
                 error_pulse: 0.0,
                 success_pulse: 0.0,
-                _pad: 0.0,
+                fx_kind: 0.0,
+                fx_pulse: 0.0,
+                _pad: [0.0; 3],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -754,7 +758,6 @@ impl Renderer {
         mux_badge: &str,
         shake_offset: [f32; 2],
         screensaver_active: bool,
-        fx_shader_override: Option<ShaderPreset>,
         toast: Option<(&str, f32)>,
         uniforms: PostUniforms,
     ) {
@@ -2315,8 +2318,6 @@ impl Renderer {
 
             let active_preset = if screensaver_active {
                 ShaderPreset::Screensaver
-            } else if let Some(ov) = fx_shader_override {
-                ov
             } else {
                 config.shader
             };
@@ -2560,7 +2561,7 @@ mod tests {
 
     #[test]
     fn post_uniforms_matches_wgsl_alignment() {
-        assert_eq!(std::mem::size_of::<PostUniforms>(), 48);
+        assert_eq!(std::mem::size_of::<PostUniforms>(), 64);
     }
 
     #[test]

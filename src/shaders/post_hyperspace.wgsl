@@ -7,7 +7,11 @@ struct Uniforms {
     keystroke_pulse: f32,
     error_pulse: f32,
     success_pulse: f32,
-    _pad: f32,
+    fx_kind: f32,
+    fx_pulse: f32,
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
 };
 
 @group(0) @binding(0) var scene_tex: texture_2d<f32>;
@@ -63,11 +67,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     // Subtle radial warp surge on keystrokes
     let dir = p / r;
-    let surge = (0.001 + 0.004 * u.keystroke_pulse) * smoothstep(0.15, 0.85, r);
+    let surge = (0.001 + 0.004 * u.keystroke_pulse + 0.012 * u.fx_pulse) * smoothstep(0.15, 0.85, r);
     let sample_uv = clamp(in.uv - dir * surge, vec2<f32>(0.0), vec2<f32>(1.0));
     let base = textureSample(scene_tex, scene_sampler, sample_uv);
 
-    let warp_t = u.time * (1.0 + 0.35 * u.keystroke_pulse);
+    let warp_t = u.time * (1.0 + 0.35 * u.keystroke_pulse + 1.4 * u.fx_pulse);
     let s1 = star_layer(angle, log_r, warp_t, 54.0, 1.0);
     let s2 = star_layer(angle, log_r * 1.3, warp_t * 1.25, 88.0, 7.0);
     let s3 = star_layer(angle, log_r * 0.8, warp_t * 0.85, 34.0, 19.0);

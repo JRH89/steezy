@@ -7,7 +7,11 @@ struct Uniforms {
     keystroke_pulse: f32,
     error_pulse: f32,
     success_pulse: f32,
-    _pad: f32,
+    fx_kind: f32,
+    fx_pulse: f32,
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
 };
 
 @group(0) @binding(0) var scene_tex: texture_2d<f32>;
@@ -38,7 +42,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let angle = atan2(delta.y, delta.x);
 
     // Subtle gravitational swirl around cursor on keystrokes
-    let swirl = exp(-d * 7.0) * (0.04 + 0.14 * u.keystroke_pulse);
+    let swirl = exp(-d * 7.0) * (0.04 + 0.14 * u.keystroke_pulse + 0.22 * u.fx_pulse);
     let rot = angle + swirl;
     let warped = u.cursor_pos + vec2<f32>(cos(rot) * d / aspect, sin(rot) * d);
     let base = textureSample(scene_tex, scene_sampler, clamp(warped, vec2<f32>(0.0), vec2<f32>(1.0)));

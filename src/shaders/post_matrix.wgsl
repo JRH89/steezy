@@ -7,7 +7,11 @@ struct Uniforms {
     keystroke_pulse: f32,
     error_pulse: f32,
     success_pulse: f32,
-    _pad: f32,
+    fx_kind: f32,
+    fx_pulse: f32,
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
 };
 
 @group(0) @binding(0) var scene_tex: texture_2d<f32>;
@@ -58,7 +62,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let lane_mask = smoothstep(0.15, 0.4, col_x) * smoothstep(0.85, 0.6, col_x);
 
     let rain = (tail * flicker + head) * lane_mask;
-    let rain_col = vec3<f32>(0.12, 0.95, 0.42) * rain * (0.14 + 0.16 * u.keystroke_pulse)
+    var tint = vec3<f32>(0.12, 0.95, 0.42);
+    if (abs(u.fx_kind - 2.0) < 0.2 && u.fx_pulse > 0.01) {
+        tint = mix(tint, vec3<f32>(1.0, 0.2, 0.32), u.fx_pulse);
+    }
+    let rain_col = tint * rain * (0.14 + 0.16 * u.keystroke_pulse + 0.26 * u.fx_pulse)
         + vec3<f32>(0.7, 1.0, 0.85) * head * lane_mask * 0.12;
 
     return vec4<f32>(base.rgb + rain_col, base.a);
