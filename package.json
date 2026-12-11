@@ -1,6 +1,6 @@
 {
   "name": "steezy-term",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "A native Rust + wgpu GPU-accelerated terminal multiplexer with 13 reactive WGSL shaders, Hivemind AI agent mode, physics cursor, and circus mode.",
   "license": "MIT",
   "bin": {
