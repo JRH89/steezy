@@ -510,6 +510,7 @@ impl Renderer {
             (ShaderPreset::Fireworks, include_str!("../shaders/post_fireworks.wgsl")),
             (ShaderPreset::LiquidGold, include_str!("../shaders/post_gold.wgsl")),
             (ShaderPreset::Blacklight, include_str!("../shaders/post_blacklight.wgsl")),
+            (ShaderPreset::Circus, include_str!("../shaders/post_circus.wgsl")),
             (ShaderPreset::Screensaver, include_str!("../shaders/post_screensaver.wgsl")),
         ] {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {

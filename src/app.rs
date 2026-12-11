@@ -221,10 +221,10 @@ impl App {
         self.shitshow_mode = !self.shitshow_mode;
         self.last_shitshow_swap = Instant::now();
         if self.shitshow_mode {
-            self.config.shader = ShaderPreset::AcidTrip;
+            self.config.shader = ShaderPreset::Circus;
             self.config.arcade_mode = true;
             self.success_pulse = 1.0;
-            self.show_toast("CIRCUS: SHITSHOW MODE ENGAGED");
+            self.show_toast("CIRCUS MODE ENGAGED");
         } else {
             self.config.shader = ShaderPreset::Clean;
             self.show_toast("Shitshow Mode: OFF");
@@ -236,10 +236,10 @@ impl App {
             Some(MagicEffect::Shitshow) => {
                 self.shitshow_mode = true;
                 self.last_shitshow_swap = Instant::now();
-                self.config.shader = ShaderPreset::AcidTrip;
+                self.config.shader = ShaderPreset::Circus;
                 self.config.arcade_mode = true;
                 self.success_pulse = 1.0;
-                self.show_toast("CIRCUS: SHITSHOW MODE ENGAGED");
+                self.show_toast("CIRCUS MODE ENGAGED");
                 true
             }
             Some(MagicEffect::Shader(preset, msg)) => {
@@ -1437,13 +1437,15 @@ impl ApplicationHandler<AppEvent> for App {
                 if self.shitshow_mode && now.duration_since(self.last_shitshow_swap).as_secs_f32() >= 3.5 {
                     self.last_shitshow_swap = now;
                     self.config.shader = match self.config.shader {
-                        ShaderPreset::AcidTrip => ShaderPreset::Hyperspace,
+                        ShaderPreset::Circus => ShaderPreset::AcidTrip,
+                        ShaderPreset::AcidTrip => ShaderPreset::Fireworks,
+                        ShaderPreset::Fireworks => ShaderPreset::Hyperspace,
                         ShaderPreset::Hyperspace => ShaderPreset::Vortex,
-                        ShaderPreset::Vortex => ShaderPreset::Fireworks,
-                        ShaderPreset::Fireworks => ShaderPreset::CyberGlitch,
-                        ShaderPreset::CyberGlitch => ShaderPreset::SynthwaveGrid,
-                        ShaderPreset::SynthwaveGrid => ShaderPreset::Thermal,
-                        _ => ShaderPreset::AcidTrip,
+                        ShaderPreset::Vortex => ShaderPreset::CyberGlitch,
+                        ShaderPreset::CyberGlitch => ShaderPreset::LiquidGold,
+                        ShaderPreset::LiquidGold => ShaderPreset::Blacklight,
+                        ShaderPreset::Blacklight => ShaderPreset::SynthwaveGrid,
+                        _ => ShaderPreset::Circus,
                     };
                     self.keystroke_pulse = 1.0;
                 }
@@ -1471,6 +1473,7 @@ impl ApplicationHandler<AppEvent> for App {
                             | ShaderPreset::Fireworks
                             | ShaderPreset::LiquidGold
                             | ShaderPreset::Blacklight
+                            | ShaderPreset::Circus
                     );
 
                 if self.editor.open {

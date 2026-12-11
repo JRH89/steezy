@@ -21,13 +21,14 @@ pub enum ShaderPreset {
     Fireworks,
     LiquidGold,
     Blacklight,
+    Circus,
     Screensaver,
     Custom,
 }
 
 #[allow(dead_code)]
 impl ShaderPreset {
-    pub const ALL: [ShaderPreset; 15] = [
+    pub const ALL: [ShaderPreset; 16] = [
         ShaderPreset::Clean,
         ShaderPreset::Crt,
         ShaderPreset::NeonBloom,
@@ -43,6 +44,7 @@ impl ShaderPreset {
         ShaderPreset::Fireworks,
         ShaderPreset::LiquidGold,
         ShaderPreset::Blacklight,
+        ShaderPreset::Circus,
     ];
 
     pub fn label(self) -> &'static str {
@@ -62,6 +64,7 @@ impl ShaderPreset {
             ShaderPreset::Fireworks => "Fireworks",
             ShaderPreset::LiquidGold => "Liquid Gold",
             ShaderPreset::Blacklight => "Blacklight",
+            ShaderPreset::Circus => "Circus",
             ShaderPreset::Screensaver => "Kaleidoscope",
             ShaderPreset::Custom => "Custom WGSL",
         }
@@ -83,7 +86,8 @@ impl ShaderPreset {
             ShaderPreset::Thermal => ShaderPreset::Fireworks,
             ShaderPreset::Fireworks => ShaderPreset::LiquidGold,
             ShaderPreset::LiquidGold => ShaderPreset::Blacklight,
-            ShaderPreset::Blacklight => ShaderPreset::Clean,
+            ShaderPreset::Blacklight => ShaderPreset::Circus,
+            ShaderPreset::Circus => ShaderPreset::Clean,
             ShaderPreset::Screensaver => ShaderPreset::Clean,
             ShaderPreset::Custom => ShaderPreset::Clean,
         }
@@ -419,6 +423,7 @@ mod tests {
             ShaderPreset::Fireworks,
             ShaderPreset::LiquidGold,
             ShaderPreset::Blacklight,
+            ShaderPreset::Circus,
             ShaderPreset::Clean,
         ] {
             s = s.next();

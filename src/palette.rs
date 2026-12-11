@@ -296,6 +296,11 @@ impl CommandPalette {
                     action: PaletteAction::SetShader(ShaderPreset::Blacklight),
                 },
                 PaletteItem {
+                    title: "Shader: Circus",
+                    subtitle: "Spinning big-top rays, falling confetti & rainbow cursor",
+                    action: PaletteAction::SetShader(ShaderPreset::Circus),
+                },
+                PaletteItem {
                     title: "Arcade: Toggle Combo & WPM Meter",
                     subtitle: "Live typing speed & combo counter in HUD",
                     action: PaletteAction::ToggleArcadeMode,
