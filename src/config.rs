@@ -10,16 +10,18 @@ pub enum ShaderPreset {
     Crt,
     NeonBloom,
     CyberPulse,
+    AcidTrip,
     Custom,
 }
 
 #[allow(dead_code)]
 impl ShaderPreset {
-    pub const ALL: [ShaderPreset; 4] = [
+    pub const ALL: [ShaderPreset; 5] = [
         ShaderPreset::Clean,
         ShaderPreset::Crt,
         ShaderPreset::NeonBloom,
         ShaderPreset::CyberPulse,
+        ShaderPreset::AcidTrip,
     ];
 
     pub fn label(self) -> &'static str {
@@ -28,6 +30,7 @@ impl ShaderPreset {
             ShaderPreset::Crt => "CRT Phosphor",
             ShaderPreset::NeonBloom => "Neon Bloom",
             ShaderPreset::CyberPulse => "Cyber Pulse",
+            ShaderPreset::AcidTrip => "Acid Trip",
             ShaderPreset::Custom => "Custom WGSL",
         }
     }
@@ -37,7 +40,8 @@ impl ShaderPreset {
             ShaderPreset::Clean => ShaderPreset::Crt,
             ShaderPreset::Crt => ShaderPreset::NeonBloom,
             ShaderPreset::NeonBloom => ShaderPreset::CyberPulse,
-            ShaderPreset::CyberPulse => ShaderPreset::Clean,
+            ShaderPreset::CyberPulse => ShaderPreset::AcidTrip,
+            ShaderPreset::AcidTrip => ShaderPreset::Clean,
             ShaderPreset::Custom => ShaderPreset::Clean,
         }
     }
@@ -354,7 +358,8 @@ mod tests {
         assert_eq!(s.next(), ShaderPreset::Crt);
         assert_eq!(s.next().next(), ShaderPreset::NeonBloom);
         assert_eq!(s.next().next().next(), ShaderPreset::CyberPulse);
-        assert_eq!(s.next().next().next().next(), ShaderPreset::Clean);
+        assert_eq!(s.next().next().next().next(), ShaderPreset::AcidTrip);
+        assert_eq!(s.next().next().next().next().next(), ShaderPreset::Clean);
     }
 
     #[test]

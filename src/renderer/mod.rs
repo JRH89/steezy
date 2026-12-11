@@ -498,6 +498,7 @@ impl Renderer {
             (ShaderPreset::Crt, include_str!("../shaders/post_crt.wgsl")),
             (ShaderPreset::NeonBloom, include_str!("../shaders/post_bloom.wgsl")),
             (ShaderPreset::CyberPulse, include_str!("../shaders/post_cyber.wgsl")),
+            (ShaderPreset::AcidTrip, include_str!("../shaders/post_acid.wgsl")),
         ] {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(preset.label()),

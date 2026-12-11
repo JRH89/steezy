@@ -157,6 +157,11 @@ impl CommandPalette {
                     action: PaletteAction::SetShader(ShaderPreset::CyberPulse),
                 },
                 PaletteItem {
+                    title: "Shader: Acid Trip",
+                    subtitle: "Liquid waves, prism dispersion & iridescent cursor plasma",
+                    action: PaletteAction::SetShader(ShaderPreset::AcidTrip),
+                },
+                PaletteItem {
                     title: "Theme: Steezy Vice",
                     subtitle: "90s chrome cyan, subtle rose & obsidian",
                     action: PaletteAction::SetTheme("Steezy Vice"),
