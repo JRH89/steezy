@@ -1,8 +1,10 @@
 use crate::blocks::BlockStatus;
+use crate::browser::SteezyBrowser;
 use crate::config::{Config, Rgba, ShaderPreset, Theme};
 use crate::editor::{highlight_line, EditorMode, SteezyEditor};
 use crate::hivemind::{AgentStatus, HiveTaskSummary, HivemindAgentEntry};
 use crate::kitty_gfx::KittyImageStore;
+use crate::media::VIDEO_IMAGE_ID;
 use crate::palette::CommandPalette;
 use crate::pane::{PaneId, Rect};
 use crate::search::SearchOverlay;
@@ -197,6 +199,7 @@ pub struct Renderer {
     pub last_overview_rects: Vec<(usize, Rect)>,
     pub last_hivemind_agent_rects: Vec<(usize, PaneId, Rect)>,
     pub last_hivemind_spawn_rects: Vec<(&'static str, Rect)>,
+    pub last_browser_link_rects: Vec<(usize, Rect)>,
     primary_font_family: String,
     omarchy_faces: Vec<(fontdb::ID, String)>,
 }
@@ -653,6 +656,7 @@ impl Renderer {
             last_overview_rects: Vec::new(),
             last_hivemind_agent_rects: Vec::new(),
             last_hivemind_spawn_rects: Vec::new(),
+            last_browser_link_rects: Vec::new(),
             primary_font_family,
             omarchy_faces,
         }
@@ -755,6 +759,7 @@ impl Renderer {
         overview_cards: Option<&[OverviewCard<'_>]>,
         hivemind: Option<&HivemindView<'_>>,
         editor: Option<&SteezyEditor>,
+        browser: Option<&SteezyBrowser>,
         mux_badge: &str,
         shake_offset: [f32; 2],
         screensaver_active: bool,
@@ -791,7 +796,95 @@ impl Renderer {
         let pad = config.padding_px;
 
         let multi_pane = panes.len() > 1;
-        if let Some(ed) = editor {
+        self.last_browser_link_rects.clear();
+        if let Some(br) = browser {
+            let sw = self.surface_config.width as f32;
+            let sh = self.surface_config.height as f32;
+            let br_rect = Rect {
+                x: 0.0,
+                y: TAB_BAR_H,
+                w: sw,
+                h: (sh - TAB_BAR_H).max(1.0),
+            };
+            bg_quads.push(QuadInstance {
+                rect: [br_rect.x, br_rect.y, br_rect.w, br_rect.h],
+                color: theme.background.to_linear_array(),
+            });
+
+            // Address bar
+            let bar_y = TAB_BAR_H + 8.0;
+            let bar_h = 30.0;
+            bg_quads.push(QuadInstance {
+                rect: [14.0, bar_y, (sw - 28.0).max(100.0), bar_h],
+                color: Rgba::from_u8(24, 21, 38, 250).to_linear_array(),
+            });
+            if br.editing_url {
+                bg_quads.push(QuadInstance {
+                    rect: [14.0, bar_y + bar_h - 2.0, (sw - 28.0).max(100.0), 2.0],
+                    color: theme.accent.to_linear_array(),
+                });
+            }
+            let primary_family = if self.primary_font_family == "monospace" {
+                Family::Monospace
+            } else {
+                Family::Name(&self.primary_font_family)
+            };
+            let url_txt = if br.editing_url {
+                format!(" 🌐 {}_", br.url_input)
+            } else if !br.link_jump_buf.is_empty() {
+                format!(" 🌐 {}   [link #{}]", br.url_input, br.link_jump_buf)
+            } else {
+                format!(
+                    " 🌐 {}   (Ctrl+L: URL · j/k: scroll · b: back · r: reload · Esc: close)",
+                    br.url_input
+                )
+            };
+            let mut ubuf = Buffer::new(&mut self.font_system, Metrics::new(13.0, 20.0));
+            ubuf.set_size(&mut self.font_system, Some((sw - 44.0).max(80.0)), Some(26.0));
+            ubuf.set_text(
+                &mut self.font_system,
+                &url_txt,
+                Attrs::new().family(primary_family).color(to_glyphon_color(
+                    if br.editing_url { theme.accent } else { theme.foreground },
+                )),
+                Shaping::Basic,
+            );
+            ubuf.shape_until_scroll(&mut self.font_system, false);
+            editor_buffers.push((ubuf, 22.0, bar_y + 5.0, br_rect));
+
+            let content_top = bar_y + bar_h + 12.0;
+            let visible_rows = (((sh - content_top - 12.0) / self.cell_h).floor() as usize).max(1);
+            for (idx, line) in br.lines.iter().skip(br.scroll).take(visible_rows).enumerate() {
+                let ry = content_top + idx as f32 * self.cell_h;
+                let col = if line.is_heading {
+                    theme.accent
+                } else if line.link_idx.is_some() {
+                    theme.cursor
+                } else {
+                    theme.foreground
+                };
+                if let Some(lidx) = line.link_idx {
+                    self.last_browser_link_rects.push((
+                        lidx,
+                        Rect {
+                            x: 18.0,
+                            y: ry,
+                            w: (sw - 36.0).max(60.0),
+                            h: self.cell_h,
+                        },
+                    ));
+                }
+                let mut lbuf = Buffer::new(&mut self.font_system, metrics);
+                lbuf.set_size(&mut self.font_system, Some((sw - 44.0).max(80.0)), Some(self.cell_h + 2.0));
+                let mut attrs = Attrs::new().family(primary_family).color(to_glyphon_color(col));
+                if line.is_heading {
+                    attrs = attrs.weight(Weight::BOLD);
+                }
+                lbuf.set_text(&mut self.font_system, &line.text, attrs, Shaping::Advanced);
+                lbuf.shape_until_scroll(&mut self.font_system, false);
+                editor_buffers.push((lbuf, 22.0, ry, br_rect));
+            }
+        } else if let Some(ed) = editor {
             let sw = self.surface_config.width as f32;
             let sh = self.surface_config.height as f32;
             let ed_rect = Rect {
@@ -1002,10 +1095,11 @@ impl Renderer {
             // Upload & queue Kitty inline images for this pane
             for placement in &pane.kitty_images.placements {
                 if let Some(img) = pane.kitty_images.images.get(&placement.image_id) {
-                    let needs_upload = self
-                        .image_textures
-                        .get(&img.id)
-                        .is_none_or(|(w, h, _)| *w != img.width || *h != img.height);
+                    let needs_upload = img.id == VIDEO_IMAGE_ID
+                        || self
+                            .image_textures
+                            .get(&img.id)
+                            .is_none_or(|(w, h, _)| *w != img.width || *h != img.height);
                     if needs_upload {
                         let tex = self.device.create_texture(&wgpu::TextureDescriptor {
                             label: Some("kitty-img"),

@@ -7,6 +7,8 @@ pub enum PaletteAction {
     ToggleOverview,
     ToggleHivemind,
     ToggleEditor,
+    ToggleBrowser,
+    StopVideo,
     TogglePaneZoom,
     ToggleBroadcast,
     LayoutDev3,
@@ -90,6 +92,16 @@ impl CommandPalette {
                     title: "Tab: Next Tab",
                     subtitle: "Ctrl+Shift+Tab",
                     action: PaletteAction::NextTab,
+                },
+                PaletteItem {
+                    title: "Browser: Toggle Built-In Steezy Web Browser",
+                    subtitle: "Ctrl+Shift+G (or OSC 999;browse=<url>)",
+                    action: PaletteAction::ToggleBrowser,
+                },
+                PaletteItem {
+                    title: "Media: Stop Playing Terminal Video",
+                    subtitle: "Stops OSC 999;play=<file> stream",
+                    action: PaletteAction::StopVideo,
                 },
                 PaletteItem {
                     title: "Editor: Toggle Steezy Modal Editor (Neovim Mode)",

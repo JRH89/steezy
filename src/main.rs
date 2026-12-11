@@ -2,11 +2,13 @@ mod app;
 mod arcade;
 mod banner;
 mod blocks;
+mod browser;
 mod cmd_fx;
 mod config;
 mod editor;
 mod hivemind;
 mod kitty_gfx;
+mod media;
 mod palette;
 mod pane;
 mod renderer;
@@ -26,6 +28,8 @@ struct CliArgs {
     initial_cmd: Option<Vec<String>>,
     edit_file: Option<PathBuf>,
     edit_scratch: bool,
+    browse_url: Option<String>,
+    play_video: Option<String>,
     daemon_name: Option<String>,
     attach_name: Option<String>,
     list_sessions: bool,
@@ -45,6 +49,8 @@ fn parse_args() -> CliArgs {
     let mut initial_cmd = None;
     let mut edit_file = None;
     let mut edit_scratch = invoked_as_stz;
+    let mut browse_url = None;
+    let mut play_video = None;
     let mut daemon_name = None;
     let mut attach_name = None;
     let mut list_sessions = false;
@@ -65,6 +71,14 @@ fn parse_args() -> CliArgs {
             } else {
                 edit_scratch = true;
             }
+        } else if let Some(url) = arg.strip_prefix("--browse=") {
+            browse_url = Some(url.to_string());
+        } else if arg == "--browse" {
+            browse_url = args.next();
+        } else if let Some(path) = arg.strip_prefix("--play=") {
+            play_video = Some(path.to_string());
+        } else if arg == "--play" {
+            play_video = args.next();
         } else if arg == "--sessions" {
             list_sessions = true;
         } else if arg == "--list-shaders" {
@@ -106,6 +120,8 @@ fn parse_args() -> CliArgs {
         initial_cmd,
         edit_file,
         edit_scratch,
+        browse_url,
+        play_video,
         daemon_name,
         attach_name,
         list_sessions,
@@ -192,6 +208,8 @@ fn main() {
         cli.attach_name,
         cli.edit_file,
         cli.edit_scratch,
+        cli.browse_url,
+        cli.play_video,
     );
     if let Err(e) = event_loop.run_app(&mut app) {
         log::error!("steezy event loop exited with error: {e}");

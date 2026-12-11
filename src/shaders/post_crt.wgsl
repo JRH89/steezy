@@ -111,11 +111,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     // Dual-radius phosphor glow (from phosphor_glow.txt):
     // tight near pass keeps glyph edges legible, wide far pass adds ambient CRT haze.
-    let glow_threshold = 0.08;
-    let glow_near = gaussian_phosphor(cuv, texel * 1.25, glow_threshold);
-    let glow_far  = gaussian_phosphor(cuv, texel * 3.8, glow_threshold);
-    let near_intensity = 0.48 + 0.18 * u.keystroke_pulse + 0.25 * fx;
-    let far_intensity  = 0.28 + 0.12 * u.keystroke_pulse + 0.20 * fx;
+    let glow_threshold = 0.05;
+    let glow_near = gaussian_phosphor(cuv, texel * 1.35, glow_threshold);
+    let glow_far  = gaussian_phosphor(cuv, texel * 4.2, glow_threshold);
+    let near_intensity = 0.68 + 0.22 * u.keystroke_pulse + 0.28 * fx;
+    let far_intensity  = 0.42 + 0.16 * u.keystroke_pulse + 0.22 * fx;
     col = col + glow_near * near_intensity + glow_far * far_intensity;
 
     // Sony Trinitron RGB aperture-grille phosphor triads

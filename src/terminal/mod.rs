@@ -1,7 +1,9 @@
 use crate::banner;
 use crate::blocks::{BlockStatus, BlockTracker};
+use crate::browser::{BrowserLine, BrowserLink};
 use crate::config::{Rgba, Theme};
-use crate::kitty_gfx::{KittyEvent, KittyGfxScanner, KittyImageStore};
+use crate::kitty_gfx::{DecodedImage, KittyEvent, KittyGfxScanner, KittyImageStore};
+use crate::media::{parse_osc999_payload, Osc999Action};
 use crate::pane::PaneId;
 use crate::search::SearchEntry;
 use alacritty_terminal::event::{Event, EventListener, OnResize, WindowSize};
@@ -26,6 +28,9 @@ pub enum AppEvent {
     Title(PaneId, String),
     ClipboardStore(String),
     Osc133(PaneId, char, Option<String>),
+    Osc999(PaneId, Osc999Action),
+    VideoFrame(PaneId, DecodedImage),
+    BrowserLoaded(String, Vec<BrowserLine>, Vec<BrowserLink>),
     KittyGfx(PaneId, KittyEvent),
     Exit(PaneId),
 }
@@ -242,9 +247,17 @@ impl TerminalPane {
                             }
                             Ok(n) => {
                                 read_any = true;
-                                for (marker, arg) in scanner.feed(&buf[..n]) {
-                                    let _ = proxy_thread
-                                        .send_event(AppEvent::Osc133(id, marker, arg));
+                                for ev in scanner.feed(&buf[..n]) {
+                                    match ev {
+                                        OscScanEvent::Osc133(marker, arg) => {
+                                            let _ = proxy_thread
+                                                .send_event(AppEvent::Osc133(id, marker, arg));
+                                        }
+                                        OscScanEvent::Osc999(act) => {
+                                            let _ = proxy_thread
+                                                .send_event(AppEvent::Osc999(id, act));
+                                        }
+                                    }
                                 }
                                 for gfx_ev in gfx_scanner.feed(&buf[..n]) {
                                     let _ = proxy_thread
@@ -680,7 +693,13 @@ fn extract_url_at(line: &str, col: usize) -> Option<String> {
     }
 }
 
-/// Streaming scanner for OSC 133 shell integration (`ESC ] 133 ; <marker> [; <arg>] (BEL | ST)`).
+/// Streaming scanner for OSC 133 (`ESC ] 133 ; ...`) and OSC 999 (`ESC ] 999 ; ...`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OscScanEvent {
+    Osc133(char, Option<String>),
+    Osc999(Osc999Action),
+}
+
 #[derive(Default)]
 pub struct Osc133Scanner {
     state: OscState,
@@ -697,7 +716,7 @@ enum OscState {
 }
 
 impl Osc133Scanner {
-    pub fn feed(&mut self, bytes: &[u8]) -> Vec<(char, Option<String>)> {
+    pub fn feed(&mut self, bytes: &[u8]) -> Vec<OscScanEvent> {
         let mut out = Vec::new();
         for &b in bytes {
             match self.state {
@@ -718,14 +737,14 @@ impl Osc133Scanner {
                 }
                 OscState::Osc => {
                     if b == 0x07 {
-                        if let Some(ev) = parse_osc133_payload(&self.buf) {
+                        if let Some(ev) = parse_osc_payload(&self.buf) {
                             out.push(ev);
                         }
                         self.buf.clear();
                         self.state = OscState::Ground;
                     } else if b == 0x1b {
                         self.state = OscState::OscEsc;
-                    } else if self.buf.len() < 128 {
+                    } else if self.buf.len() < 512 {
                         self.buf.push(b);
                     } else {
                         self.buf.clear();
@@ -734,7 +753,7 @@ impl Osc133Scanner {
                 }
                 OscState::OscEsc => {
                     if b == b'\\' {
-                        if let Some(ev) = parse_osc133_payload(&self.buf) {
+                        if let Some(ev) = parse_osc_payload(&self.buf) {
                             out.push(ev);
                         }
                         self.buf.clear();
@@ -750,13 +769,16 @@ impl Osc133Scanner {
     }
 }
 
-fn parse_osc133_payload(buf: &[u8]) -> Option<(char, Option<String>)> {
+fn parse_osc_payload(buf: &[u8]) -> Option<OscScanEvent> {
+    if let Some(act) = parse_osc999_payload(buf) {
+        return Some(OscScanEvent::Osc999(act));
+    }
     let s = std::str::from_utf8(buf).ok()?;
     let rest = s.strip_prefix("133;")?;
     let mut chars = rest.chars();
     let marker = chars.next()?;
     let after = chars.as_str().strip_prefix(';').map(|x| x.to_string());
-    Some((marker, after))
+    Some(OscScanEvent::Osc133(marker, after))
 }
 
 #[cfg(test)]
@@ -779,7 +801,10 @@ mod tests {
         let events = s.feed(b"hello\x1b]133;A\x07cmd\x1b]133;D;127\x1b\\done");
         assert_eq!(
             events,
-            vec![('A', None), ('D', Some("127".to_string()))]
+            vec![
+                OscScanEvent::Osc133('A', None),
+                OscScanEvent::Osc133('D', Some("127".to_string()))
+            ]
         );
     }
 }

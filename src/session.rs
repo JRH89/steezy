@@ -312,8 +312,15 @@ pub fn attach_session_stream(
             loop {
                 match read_frame(&mut stream_read) {
                     Ok((TAG_OUTPUT, data)) => {
-                        for (marker, arg) in osc_scanner.feed(&data) {
-                            let _ = proxy.send_event(AppEvent::Osc133(id, marker, arg));
+                        for ev in osc_scanner.feed(&data) {
+                            match ev {
+                                crate::terminal::OscScanEvent::Osc133(marker, arg) => {
+                                    let _ = proxy.send_event(AppEvent::Osc133(id, marker, arg));
+                                }
+                                crate::terminal::OscScanEvent::Osc999(act) => {
+                                    let _ = proxy.send_event(AppEvent::Osc999(id, act));
+                                }
+                            }
                         }
                         for ev in gfx_scanner.feed(&data) {
                             let _ = proxy.send_event(AppEvent::KittyGfx(id, ev));

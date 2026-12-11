@@ -1,10 +1,13 @@
 use crate::arcade::ArcadeTracker;
+use crate::browser::SteezyBrowser;
 use crate::cmd_fx::match_command_fx;
 use crate::config::{Config, ShaderPreset, Theme};
 use crate::editor::{EditorKey, SteezyEditor};
 use crate::hivemind::{
     build_worktree_agent_cmd, detect_agent_state, load_hive_tasks, HivemindAgentEntry,
 };
+use crate::kitty_gfx::ImagePlacement;
+use crate::media::{Osc999Action, VideoPlayer, VIDEO_IMAGE_ID};
 use crate::palette::{CommandPalette, PaletteAction};
 use crate::pane::{find_neighbor_pane, FocusDir, PaneId, Rect, SplitDir, Tab};
 use crate::renderer::{
@@ -48,6 +51,9 @@ pub struct App {
     search: SearchOverlay,
     smart_install: SmartInstallOverlay,
     editor: SteezyEditor,
+    browser: SteezyBrowser,
+    video_players: HashMap<PaneId, VideoPlayer>,
+    initial_play: Option<String>,
     standalone_editor: bool,
     overview_open: bool,
     hivemind_open: bool,
@@ -87,6 +93,8 @@ impl App {
         attach_session: Option<String>,
         edit_file: Option<PathBuf>,
         edit_scratch: bool,
+        browse_url: Option<String>,
+        play_video: Option<String>,
     ) -> Self {
         let theme = config.active_theme();
         let now = Instant::now();
@@ -96,6 +104,10 @@ impl App {
             editor.open_file(path);
         } else if edit_scratch {
             editor.open_scratch();
+        }
+        let mut browser = SteezyBrowser::new();
+        if let Some(ref url) = browse_url {
+            browser.navigate(url, proxy.clone());
         }
         Self {
             proxy,
@@ -115,6 +127,9 @@ impl App {
             search: SearchOverlay::new(),
             smart_install: SmartInstallOverlay::new(),
             editor,
+            browser,
+            video_players: HashMap::new(),
+            initial_play: play_video,
             standalone_editor,
             overview_open: false,
             hivemind_open: false,
@@ -209,6 +224,170 @@ impl App {
         } else {
             "Hivemind Mode: OFF"
         });
+    }
+
+    fn toggle_browser(&mut self) {
+        if self.browser.open {
+            self.browser.open = false;
+            self.browser.editing_url = false;
+        } else {
+            self.browser.open = true;
+            if self.browser.current_url.is_empty() {
+                self.browser
+                    .navigate("https://news.ycombinator.com", self.proxy.clone());
+            }
+        }
+        self.request_redraw();
+    }
+
+    fn start_video_for_pane(&mut self, id: PaneId, raw_path: &str) {
+        self.stop_video_for_pane(id);
+        if let Some(player) = VideoPlayer::spawn(id, raw_path, self.proxy.clone()) {
+            self.video_players.insert(id, player);
+            self.show_toast(format!("Playing video: {raw_path}"));
+        } else {
+            self.show_toast(format!("Failed to play video: {raw_path}"));
+        }
+    }
+
+    fn stop_video_for_pane(&mut self, id: PaneId) {
+        self.video_players.remove(&id);
+        if let Some(pane) = self.panes.get_mut(&id) {
+            pane.kitty_images.images.remove(&VIDEO_IMAGE_ID);
+            pane.kitty_images
+                .placements
+                .retain(|p| p.image_id != VIDEO_IMAGE_ID);
+        }
+        self.request_redraw();
+    }
+
+    fn handle_browser_key(&mut self, event: &winit::event::KeyEvent) {
+        let ctrl = self.modifiers.control_key();
+        let shift = self.modifiers.shift_key();
+        if ctrl && shift {
+            if let PhysicalKey::Code(KeyCode::KeyP) = event.physical_key {
+                self.palette.toggle();
+                self.request_redraw();
+                return;
+            }
+            if let PhysicalKey::Code(KeyCode::KeyS) = event.physical_key {
+                self.config.shader = self.config.shader.next();
+                self.show_toast(format!("Shader: {}", self.config.shader.label()));
+                return;
+            }
+            if let PhysicalKey::Code(KeyCode::KeyG) = event.physical_key {
+                self.browser.open = false;
+                self.browser.editing_url = false;
+                self.request_redraw();
+                return;
+            }
+        }
+        if ctrl {
+            if let PhysicalKey::Code(KeyCode::KeyL) = event.physical_key {
+                self.browser.editing_url = true;
+                self.browser.url_input = self.browser.current_url.clone();
+                self.request_redraw();
+                return;
+            }
+        }
+        if self.browser.editing_url {
+            match &event.logical_key {
+                Key::Named(NamedKey::Escape) => {
+                    self.browser.editing_url = false;
+                }
+                Key::Named(NamedKey::Enter) => {
+                    let target = self.browser.url_input.clone();
+                    if !target.trim().is_empty() {
+                        self.browser.navigate(&target, self.proxy.clone());
+                    } else {
+                        self.browser.editing_url = false;
+                    }
+                }
+                Key::Named(NamedKey::Backspace) => {
+                    self.browser.url_input.pop();
+                }
+                _ => {
+                    if !ctrl {
+                        if let Some(text) = event.text.as_deref() {
+                            self.browser.url_input.push_str(text);
+                        }
+                    }
+                }
+            }
+            self.request_redraw();
+            return;
+        }
+
+        let max_scroll = self.browser.lines.len().saturating_sub(1);
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape) => {
+                self.browser.open = false;
+            }
+            Key::Named(NamedKey::ArrowDown) => {
+                self.browser.scroll = self.browser.scroll.saturating_add(1).min(max_scroll);
+            }
+            Key::Named(NamedKey::ArrowUp) => {
+                self.browser.scroll = self.browser.scroll.saturating_sub(1);
+            }
+            Key::Named(NamedKey::PageDown) | Key::Named(NamedKey::Space) => {
+                self.browser.scroll = self.browser.scroll.saturating_add(15).min(max_scroll);
+            }
+            Key::Named(NamedKey::PageUp) => {
+                self.browser.scroll = self.browser.scroll.saturating_sub(15);
+            }
+            Key::Named(NamedKey::ArrowLeft) => {
+                self.browser.back(self.proxy.clone());
+            }
+            Key::Named(NamedKey::Backspace) => {
+                self.browser.link_jump_buf.pop();
+            }
+            Key::Named(NamedKey::Enter) => {
+                if let Ok(idx) = self.browser.link_jump_buf.parse::<usize>() {
+                    if let Some(href) = self
+                        .browser
+                        .links
+                        .iter()
+                        .find(|l| l.index == idx)
+                        .map(|l| l.href.clone())
+                    {
+                        self.browser.navigate(&href, self.proxy.clone());
+                    }
+                }
+                self.browser.link_jump_buf.clear();
+            }
+            Key::Character(s) => {
+                if let Some(ch) = s.chars().next() {
+                    if ch.is_ascii_digit() {
+                        self.browser.link_jump_buf.push(ch);
+                    } else {
+                        match ch {
+                            'q' => self.browser.open = false,
+                            'j' => {
+                                self.browser.scroll =
+                                    self.browser.scroll.saturating_add(1).min(max_scroll);
+                            }
+                            'k' => {
+                                self.browser.scroll = self.browser.scroll.saturating_sub(1);
+                            }
+                            'b' => self.browser.back(self.proxy.clone()),
+                            'r' => {
+                                let url = self.browser.current_url.clone();
+                                if !url.is_empty() {
+                                    self.browser.navigate(&url, self.proxy.clone());
+                                }
+                            }
+                            'g' | '/' => {
+                                self.browser.editing_url = true;
+                                self.browser.url_input.clear();
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.request_redraw();
     }
 
     fn spawn_agent_worktree(&mut self, agent: &str) {
@@ -446,6 +625,7 @@ impl App {
             Ok(next_tree) => {
                 self.tabs[tab_idx].split_tree = next_tree;
                 self.panes.remove(&id);
+                self.video_players.remove(&id);
                 if self.tabs[tab_idx].focused_pane == id {
                     let mut ids = Vec::new();
                     self.tabs[tab_idx].split_tree.pane_ids(&mut ids);
@@ -509,6 +689,14 @@ impl App {
                 } else {
                     self.editor.open_scratch();
                 }
+            }
+            PaletteAction::ToggleBrowser => {
+                self.toggle_browser();
+            }
+            PaletteAction::StopVideo => {
+                let id = self.focused_pane();
+                self.stop_video_for_pane(id);
+                self.show_toast("Stopped video playback");
             }
             PaletteAction::TogglePaneZoom => {
                 self.toggle_pane_zoom();
@@ -885,6 +1073,10 @@ impl App {
                         self.request_redraw();
                         return;
                     }
+                    KeyCode::KeyG => {
+                        self.toggle_browser();
+                        return;
+                    }
                     KeyCode::KeyZ => {
                         self.toggle_pane_zoom();
                         return;
@@ -1071,6 +1263,10 @@ impl ApplicationHandler<AppEvent> for App {
         self.window = Some(window);
         self.renderer = Some(renderer);
         self.spawn_initial_pane(size.width, size.height);
+        if let Some(path) = self.initial_play.take() {
+            let id = self.focused_pane();
+            self.start_video_for_pane(id, &path);
+        }
         self.request_redraw();
     }
 
@@ -1123,6 +1319,48 @@ impl ApplicationHandler<AppEvent> for App {
                     self.request_redraw();
                 }
             }
+            AppEvent::Osc999(id, act) => match act {
+                Osc999Action::PlayVideo(path) => {
+                    self.start_video_for_pane(id, &path);
+                }
+                Osc999Action::StopVideo => {
+                    self.stop_video_for_pane(id);
+                }
+                Osc999Action::Browse(url) => {
+                    self.browser.navigate(&url, self.proxy.clone());
+                    self.request_redraw();
+                }
+            },
+            AppEvent::VideoFrame(id, img) => {
+                if let Some(pane) = self.panes.get_mut(&id) {
+                    pane.kitty_images.images.insert(VIDEO_IMAGE_ID, img);
+                    if !pane
+                        .kitty_images
+                        .placements
+                        .iter()
+                        .any(|p| p.image_id == VIDEO_IMAGE_ID)
+                    {
+                        let (col, row) = {
+                            let t = pane.term.lock();
+                            let p = t.grid().cursor.point;
+                            let off = t.grid().display_offset() as i32;
+                            (p.column.0, (p.line.0 + off).max(0) as usize)
+                        };
+                        pane.kitty_images.placements.push(ImagePlacement {
+                            image_id: VIDEO_IMAGE_ID,
+                            col,
+                            row,
+                            cols: 64,
+                            rows: 20,
+                        });
+                    }
+                    self.request_redraw();
+                }
+            }
+            AppEvent::BrowserLoaded(url, lines, links) => {
+                self.browser.apply_loaded(url, lines, links);
+                self.request_redraw();
+            }
             AppEvent::Exit(id) => {
                 self.close_pane(id, event_loop);
                 self.request_redraw();
@@ -1162,6 +1400,8 @@ impl ApplicationHandler<AppEvent> for App {
                         self.handle_search_key(&event);
                     } else if self.smart_install.open {
                         self.handle_smart_install_key(&event);
+                    } else if self.browser.open {
+                        self.handle_browser_key(&event);
                     } else if self.editor.open {
                         let ctrl = self.modifiers.control_key();
                         let shift = self.modifiers.shift_key();
@@ -1298,6 +1538,27 @@ impl ApplicationHandler<AppEvent> for App {
                         let px = self.cursor_pos_px.0 as f32;
                         let py = self.cursor_pos_px.1 as f32;
 
+                        // Clickable browser links
+                        if self.browser.open && py > TAB_BAR_H {
+                            let link_href = self.renderer.as_ref().and_then(|r| {
+                                r.last_browser_link_rects
+                                    .iter()
+                                    .find(|(_, rect)| rect.contains(px, py))
+                                    .and_then(|(idx, _)| {
+                                        self.browser
+                                            .links
+                                            .iter()
+                                            .find(|l| l.index == *idx)
+                                            .map(|l| l.href.clone())
+                                    })
+                            });
+                            if let Some(href) = link_href {
+                                self.browser.navigate(&href, self.proxy.clone());
+                                self.request_redraw();
+                            }
+                            return;
+                        }
+
                         // Clickable overview cards
                         if self.overview_open {
                             if let Some(r) = self.renderer.as_ref() {
@@ -1414,7 +1675,19 @@ impl ApplicationHandler<AppEvent> for App {
                     MouseScrollDelta::PixelDelta(pos) => (pos.y / 16.0).round() as i32,
                 };
                 if lines != 0 {
-                    if let Some(pane) = self.panes.get(&self.focused_pane()) {
+                    if self.browser.open {
+                        if lines > 0 {
+                            self.browser.scroll = self.browser.scroll.saturating_sub(lines as usize);
+                        } else {
+                            let max_scroll = self.browser.lines.len().saturating_sub(1);
+                            self.browser.scroll = self
+                                .browser
+                                .scroll
+                                .saturating_add((-lines) as usize)
+                                .min(max_scroll);
+                        }
+                        self.request_redraw();
+                    } else if let Some(pane) = self.panes.get(&self.focused_pane()) {
                         pane.scroll_lines(lines);
                         self.request_redraw();
                     }
@@ -1720,6 +1993,11 @@ impl ApplicationHandler<AppEvent> for App {
                     hivemind_view.as_ref(),
                     if self.editor.open {
                         Some(&self.editor)
+                    } else {
+                        None
+                    },
+                    if self.browser.open {
+                        Some(&self.browser)
                     } else {
                         None
                     },
