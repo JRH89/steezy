@@ -398,6 +398,21 @@ impl Config {
         }
     }
 
+    /// Persist current config (theme, shader, font size, toggles) to `~/.config/steezy/config.toml`.
+    pub fn save(&self) {
+        let Some(path) = Self::config_path() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(serialized) = toml::to_string_pretty(self) {
+            if let Err(e) = std::fs::write(&path, serialized) {
+                log::warn!("Failed to save config to {:?}: {e}", path);
+            }
+        }
+    }
+
     pub fn active_theme(&self) -> Theme {
         Theme::by_name(&self.theme)
     }

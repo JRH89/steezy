@@ -546,20 +546,24 @@ impl App {
             PaletteAction::ZoomReset => self.reset_zoom(),
             PaletteAction::CycleShader => {
                 self.config.shader = self.config.shader.next();
+                self.config.save();
                 self.show_toast(format!("Shader: {}", self.config.shader.label()));
             }
             PaletteAction::LoadCustomShader => self.load_custom_shader(),
             PaletteAction::SetShader(preset) => {
                 self.config.shader = preset;
+                self.config.save();
                 self.show_toast(format!("Shader: {}", preset.label()));
             }
             PaletteAction::SetTheme(name) => {
                 self.config.theme = name.to_string();
                 self.theme = Theme::by_name(name);
+                self.config.save();
                 self.show_toast(format!("Theme: {name}"));
             }
             PaletteAction::TogglePhysicsCursor => {
                 self.config.physics_cursor = !self.config.physics_cursor;
+                self.config.save();
                 self.show_toast(format!(
                     "Physics Cursor: {}",
                     if self.config.physics_cursor { "ON" } else { "OFF" }
@@ -567,6 +571,7 @@ impl App {
             }
             PaletteAction::ToggleCommandBlocks => {
                 self.config.command_blocks = !self.config.command_blocks;
+                self.config.save();
                 self.show_toast(format!(
                     "Command Blocks: {}",
                     if self.config.command_blocks { "ON" } else { "OFF" }
@@ -574,6 +579,7 @@ impl App {
             }
             PaletteAction::ToggleArcadeMode => {
                 self.config.arcade_mode = !self.config.arcade_mode;
+                self.config.save();
                 self.show_toast(format!(
                     "Arcade WPM/Combo: {}",
                     if self.config.arcade_mode { "ON" } else { "OFF" }
@@ -581,6 +587,7 @@ impl App {
             }
             PaletteAction::ToggleErrorShake => {
                 self.config.error_shake = !self.config.error_shake;
+                self.config.save();
                 self.show_toast(format!(
                     "Error Screen Shake: {}",
                     if self.config.error_shake { "ON" } else { "OFF" }
@@ -588,6 +595,7 @@ impl App {
             }
             PaletteAction::ToggleCommandFx => {
                 self.config.command_fx = !self.config.command_fx;
+                self.config.save();
                 self.show_toast(format!(
                     "Command FX: {}",
                     if self.config.command_fx { "ON" } else { "OFF" }
@@ -639,6 +647,7 @@ impl App {
 
     fn adjust_zoom(&mut self, delta: f32) {
         self.config.font_size = (self.config.font_size + delta).clamp(8.0, 36.0);
+        self.config.save();
         if let Some(r) = self.renderer.as_mut() {
             r.update_metrics(&self.config);
         }
@@ -648,6 +657,7 @@ impl App {
 
     fn reset_zoom(&mut self) {
         self.config.font_size = Config::default().font_size;
+        self.config.save();
         if let Some(r) = self.renderer.as_mut() {
             r.update_metrics(&self.config);
         }
@@ -932,6 +942,7 @@ impl App {
                     }
                     KeyCode::KeyS => {
                         self.config.shader = self.config.shader.next();
+                        self.config.save();
                         self.show_toast(format!("Shader: {}", self.config.shader.label()));
                         return;
                     }
