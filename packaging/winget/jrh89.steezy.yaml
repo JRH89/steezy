@@ -1,0 +1,16 @@
+PackageIdentifier: jrh89.steezy
+PackageVersion: 0.1.0
+PackageName: steezy
+Publisher: jrh89
+License: MIT
+ShortDescription: Native Rust + wgpu GPU-accelerated terminal multiplexer with reactive WGSL shaders and Hivemind mode
+PackageUrl: https://github.com/jrh89/steezy
+Installers:
+  - Architecture: x64
+    InstallerType: portable
+    InstallerUrl: https://github.com/jrh89/steezy/releases/download/v0.1.0/steezy-windows-x86_64.exe
+    InstallerSha256: REPLACE_WITH_RELEASE_SHA256
+    Commands:
+      - steezy
+ManifestType: singleton
+ManifestVersion: 1.6.0

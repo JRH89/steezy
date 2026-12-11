@@ -23,9 +23,24 @@ cargo install --path .
 npm install -g steezy
 ```
 
-### Arch Linux (`makepkg`)
+### Arch Linux (`pacman` / `makepkg` / AUR)
 ```bash
+# Local makepkg
 cd packaging && makepkg -si
+
+# AUR (after publishing packaging/aur/PKGBUILD)
+yay -S steezy
+```
+
+### macOS (Homebrew)
+```bash
+brew install --build-from-source ./Formula/steezy.rb
+# Or once tapped: brew install jrh89/steezy/steezy
+```
+
+### Windows (WinGet)
+```powershell
+winget install jrh89.steezy
 ```
 
 ### Install Script (build + desktop entry + default terminal)

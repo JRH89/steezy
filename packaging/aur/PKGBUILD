@@ -1,0 +1,24 @@
+# Maintainer: jrh89
+pkgname=steezy
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Native Rust + wgpu GPU-accelerated terminal multiplexer with reactive WGSL shaders and Hivemind mode"
+arch=('x86_64' 'aarch64')
+url="https://github.com/jrh89/steezy"
+license=('MIT')
+depends=('vulkan-icd-loader' 'wayland' 'libxkbcommon' 'fontconfig' 'freetype2')
+makedepends=('cargo' 'git')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "$srcdir/$pkgname-$pkgver"
+  export CARGO_TARGET_DIR=target
+  cargo build --release --locked
+}
+
+package() {
+  cd "$srcdir/$pkgname-$pkgver"
+  install -Dm755 "target/release/steezy" "$pkgdir/usr/bin/steezy"
+  install -Dm644 "README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
+}
