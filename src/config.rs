@@ -18,6 +18,7 @@ pub enum ShaderPreset {
     CyberGlitch,
     Aurora,
     Thermal,
+    Screensaver,
     Custom,
 }
 
@@ -52,6 +53,7 @@ impl ShaderPreset {
             ShaderPreset::CyberGlitch => "Cyber Glitch",
             ShaderPreset::Aurora => "Aurora",
             ShaderPreset::Thermal => "Thermal",
+            ShaderPreset::Screensaver => "Kaleidoscope",
             ShaderPreset::Custom => "Custom WGSL",
         }
     }
@@ -70,6 +72,7 @@ impl ShaderPreset {
             ShaderPreset::CyberGlitch => ShaderPreset::Aurora,
             ShaderPreset::Aurora => ShaderPreset::Thermal,
             ShaderPreset::Thermal => ShaderPreset::Clean,
+            ShaderPreset::Screensaver => ShaderPreset::Clean,
             ShaderPreset::Custom => ShaderPreset::Clean,
         }
     }
@@ -331,6 +334,9 @@ pub struct Config {
     pub shader: ShaderPreset,
     pub physics_cursor: bool,
     pub command_blocks: bool,
+    pub arcade_mode: bool,
+    pub error_shake: bool,
+    pub screensaver_secs: f32,
     pub scrollback_lines: usize,
     pub shell: Option<String>,
 }
@@ -346,6 +352,9 @@ impl Default for Config {
             shader: ShaderPreset::CyberPulse,
             physics_cursor: true,
             command_blocks: true,
+            arcade_mode: true,
+            error_shake: true,
+            screensaver_secs: 45.0,
             scrollback_lines: 10_000,
             shell: None,
         }

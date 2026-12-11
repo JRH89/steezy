@@ -1,4 +1,5 @@
 mod app;
+mod arcade;
 mod banner;
 mod blocks;
 mod config;

@@ -1,3 +1,4 @@
+use crate::arcade::ArcadeTracker;
 use crate::config::{Config, ShaderPreset, Theme};
 use crate::hivemind::{
     build_worktree_agent_cmd, detect_agent_state, load_hive_tasks, HivemindAgentEntry,
@@ -56,9 +57,12 @@ pub struct App {
     // Animation & reactive shader state
     start_time: Instant,
     last_frame: Instant,
+    last_activity: Instant,
     last_config_check: Instant,
     config_mtime: Option<SystemTime>,
     cursor_phys: PhysicsCursor,
+    arcade: ArcadeTracker,
+    manual_screensaver: bool,
     keystroke_pulse: f32,
     error_pulse: f32,
     success_pulse: f32,
@@ -102,11 +106,14 @@ impl App {
             mouse_selecting: false,
             start_time: now,
             last_frame: now,
+            last_activity: now,
             last_config_check: now,
             config_mtime: Config::config_path()
                 .and_then(|p| std::fs::metadata(p).ok())
                 .and_then(|m| m.modified().ok()),
             cursor_phys: PhysicsCursor::default(),
+            arcade: ArcadeTracker::default(),
+            manual_screensaver: false,
             keystroke_pulse: 0.0,
             error_pulse: 0.0,
             success_pulse: 0.0,
@@ -490,6 +497,23 @@ impl App {
                     "Command Blocks: {}",
                     if self.config.command_blocks { "ON" } else { "OFF" }
                 ));
+            }
+            PaletteAction::ToggleArcadeMode => {
+                self.config.arcade_mode = !self.config.arcade_mode;
+                self.show_toast(format!(
+                    "Arcade WPM/Combo: {}",
+                    if self.config.arcade_mode { "ON" } else { "OFF" }
+                ));
+            }
+            PaletteAction::ToggleErrorShake => {
+                self.config.error_shake = !self.config.error_shake;
+                self.show_toast(format!(
+                    "Error Screen Shake: {}",
+                    if self.config.error_shake { "ON" } else { "OFF" }
+                ));
+            }
+            PaletteAction::TriggerScreensaver => {
+                self.manual_screensaver = true;
             }
             PaletteAction::ReloadConfig => {
                 self.config = Config::load();
@@ -883,6 +907,7 @@ impl App {
                 pane.clear_selection();
                 pane.send_bytes(bytes);
             }
+            self.arcade.record_keystroke(Instant::now());
             self.keystroke_pulse = 1.0;
             self.request_redraw();
         }
@@ -986,6 +1011,12 @@ impl ApplicationHandler<AppEvent> for App {
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state == ElementState::Pressed {
+                    self.last_activity = Instant::now();
+                    if self.manual_screensaver {
+                        self.manual_screensaver = false;
+                        self.request_redraw();
+                        return;
+                    }
                     if self.palette.open {
                         self.handle_palette_key(&event, event_loop);
                     } else if self.search.open {
@@ -1011,6 +1042,11 @@ impl ApplicationHandler<AppEvent> for App {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
+                self.last_activity = Instant::now();
+                if self.manual_screensaver {
+                    self.manual_screensaver = false;
+                    self.request_redraw();
+                }
                 self.cursor_pos_px = (position.x, position.y);
                 if let Some((path, dir, rect)) = self.dragging_divider.clone() {
                     let ratio = match dir {
@@ -1240,9 +1276,15 @@ impl ApplicationHandler<AppEvent> for App {
                     }
                 }
 
+                let screensaver_active = self.manual_screensaver
+                    || (self.config.screensaver_secs > 0.0
+                        && now.duration_since(self.last_activity).as_secs_f32()
+                            >= self.config.screensaver_secs);
+
                 let mut animating = self.keystroke_pulse > 0.005
                     || self.error_pulse > 0.005
                     || self.success_pulse > 0.005
+                    || screensaver_active
                     || matches!(
                         self.config.shader,
                         ShaderPreset::AcidTrip
@@ -1408,14 +1450,25 @@ impl ApplicationHandler<AppEvent> for App {
                     None
                 };
 
-                let mux_badge = match (
-                    self.tabs[self.active_tab].zoomed_pane.is_some(),
-                    self.broadcast_input,
-                ) {
-                    (true, true) => "ZOOM + BROADCAST",
-                    (true, false) => "ZOOMED",
-                    (false, true) => "BROADCAST",
-                    (false, false) => "",
+                let mut mux_parts: Vec<String> = Vec::new();
+                if self.tabs[self.active_tab].zoomed_pane.is_some() {
+                    mux_parts.push("ZOOMED".into());
+                }
+                if self.broadcast_input {
+                    mux_parts.push("BROADCAST".into());
+                }
+                if self.config.arcade_mode {
+                    if let Some(lbl) = self.arcade.hud_label(now) {
+                        mux_parts.push(lbl);
+                    }
+                }
+                let mux_badge = mux_parts.join(" · ");
+
+                let shake_offset = if self.config.error_shake && self.error_pulse > 0.01 {
+                    let mag = self.error_pulse * 7.0;
+                    [(elapsed * 85.0).sin() * mag, (elapsed * 110.0).cos() * mag]
+                } else {
+                    [0.0, 0.0]
                 };
 
                 renderer.render(
@@ -1429,7 +1482,9 @@ impl ApplicationHandler<AppEvent> for App {
                     &self.smart_install,
                     overview_cards.as_deref(),
                     hivemind_view.as_ref(),
-                    mux_badge,
+                    &mux_badge,
+                    shake_offset,
+                    screensaver_active,
                     toast_view,
                     uniforms,
                 );

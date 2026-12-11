@@ -3,7 +3,7 @@
 > **Purpose:** Any AI agent or developer picking up `steezy` should read this note first, then [[01-Architecture]] and [[02-Features-and-Roadmap]].
 
 ## Current Status
-- **Phase:** Full multiplexer + Hivemind Mode + 12 WGSL shaders + Kitty gfx/kbd + OSC 133 (`cargo test`: 23/23 passing, 0 warnings, installed at `~/.cargo/bin/steezy`, registered in `~/.config/xdg-terminals.list`)
+- **Phase:** Full multiplexer + Hivemind Mode + Arcade WPM/Combo + Error Shake + Kaleidoscope Screensaver + 12 WGSL shaders + Kitty gfx/kbd + OSC 133 (`cargo test`: 24/24 passing, 0 warnings, installed at `~/.cargo/bin/steezy`, registered in `~/.config/xdg-terminals.list`)
 - **Workspace:** `/home/jrh89/Projects/steezy`
 - **Target OS:** Linux (Wayland/X11), portable via `winit` + `wgpu`
 

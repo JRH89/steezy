@@ -28,6 +28,9 @@ pub enum PaletteAction {
     SetTheme(&'static str),
     TogglePhysicsCursor,
     ToggleCommandBlocks,
+    ToggleArcadeMode,
+    ToggleErrorShake,
+    TriggerScreensaver,
     ReloadConfig,
     CopySelection,
     PasteClipboard,
@@ -264,6 +267,21 @@ impl CommandPalette {
                     title: "Pane: Close Current",
                     subtitle: "Ctrl+Shift+W",
                     action: PaletteAction::ClosePane,
+                },
+                PaletteItem {
+                    title: "Arcade: Toggle Combo & WPM Meter",
+                    subtitle: "Live typing speed & combo counter in HUD",
+                    action: PaletteAction::ToggleArcadeMode,
+                },
+                PaletteItem {
+                    title: "Effect: Toggle Screen Shake on Command Error",
+                    subtitle: "Micro-shake on non-zero exit code",
+                    action: PaletteAction::ToggleErrorShake,
+                },
+                PaletteItem {
+                    title: "Effect: Trigger Idle Kaleidoscope Screensaver",
+                    subtitle: "Wakes on any key or mouse move",
+                    action: PaletteAction::TriggerScreensaver,
                 },
                 PaletteItem {
                     title: "Toggle Physics Cursor Trail",

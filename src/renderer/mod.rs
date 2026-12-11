@@ -506,6 +506,7 @@ impl Renderer {
             (ShaderPreset::CyberGlitch, include_str!("../shaders/post_glitch.wgsl")),
             (ShaderPreset::Aurora, include_str!("../shaders/post_aurora.wgsl")),
             (ShaderPreset::Thermal, include_str!("../shaders/post_thermal.wgsl")),
+            (ShaderPreset::Screensaver, include_str!("../shaders/post_screensaver.wgsl")),
         ] {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(preset.label()),
@@ -737,6 +738,8 @@ impl Renderer {
         overview_cards: Option<&[OverviewCard<'_>]>,
         hivemind: Option<&HivemindView<'_>>,
         mux_badge: &str,
+        shake_offset: [f32; 2],
+        screensaver_active: bool,
         toast: Option<(&str, f32)>,
         uniforms: PostUniforms,
     ) {
@@ -808,8 +811,8 @@ impl Renderer {
                 });
             }
 
-            let origin_x = pane.rect.x + pad;
-            let origin_y = pane.rect.y + pad;
+            let origin_x = pane.rect.x + pad + shake_offset[0];
+            let origin_y = pane.rect.y + pad + shake_offset[1];
 
             // Upload & queue Kitty inline images for this pane
             for placement in &pane.kitty_images.placements {
@@ -2064,9 +2067,14 @@ impl Renderer {
                 occlusion_query_set: None,
             });
 
+            let active_preset = if screensaver_active {
+                ShaderPreset::Screensaver
+            } else {
+                config.shader
+            };
             let pipeline = self
                 .post_pipelines
-                .get(&config.shader)
+                .get(&active_preset)
                 .or_else(|| self.post_pipelines.get(&ShaderPreset::Clean))
                 .expect("post pipeline exists");
             pass.set_pipeline(pipeline);
