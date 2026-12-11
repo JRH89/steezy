@@ -6,6 +6,10 @@ pub enum PaletteAction {
     NextTab,
     ToggleOverview,
     ToggleHivemind,
+    TogglePaneZoom,
+    ToggleBroadcast,
+    LayoutDev3,
+    LayoutQuad2x2,
     SpawnAgentWorktree(&'static str),
     SplitHorizontal,
     SplitVertical,
@@ -80,6 +84,26 @@ impl CommandPalette {
                     title: "Tab: Next Tab",
                     subtitle: "Ctrl+Shift+Tab",
                     action: PaletteAction::NextTab,
+                },
+                PaletteItem {
+                    title: "Multiplexer: Toggle Pane Zoom (Maximize)",
+                    subtitle: "Ctrl+Shift+Z",
+                    action: PaletteAction::TogglePaneZoom,
+                },
+                PaletteItem {
+                    title: "Multiplexer: Toggle Broadcast Input to All Panes",
+                    subtitle: "Ctrl+Shift+M",
+                    action: PaletteAction::ToggleBroadcast,
+                },
+                PaletteItem {
+                    title: "Layout: 3-Pane Dev (Main + 2 Side)",
+                    subtitle: "Split left + top/bottom right",
+                    action: PaletteAction::LayoutDev3,
+                },
+                PaletteItem {
+                    title: "Layout: 2x2 Quad Grid",
+                    subtitle: "4 equal panes in active tab",
+                    action: PaletteAction::LayoutQuad2x2,
                 },
                 PaletteItem {
                     title: "Hivemind: Toggle Agent Sidebar",
@@ -180,6 +204,21 @@ impl CommandPalette {
                     title: "Shader: Vortex",
                     subtitle: "Gravitational spiral & accretion ring around cursor",
                     action: PaletteAction::SetShader(ShaderPreset::Vortex),
+                },
+                PaletteItem {
+                    title: "Shader: Cyber Glitch",
+                    subtitle: "Scanline jitter & RGB tear on keystrokes/errors",
+                    action: PaletteAction::SetShader(ShaderPreset::CyberGlitch),
+                },
+                PaletteItem {
+                    title: "Shader: Aurora",
+                    subtitle: "Shimmering northern lights ribbons",
+                    action: PaletteAction::SetShader(ShaderPreset::Aurora),
+                },
+                PaletteItem {
+                    title: "Shader: Thermal",
+                    subtitle: "Predator infrared heat-map around cursor & text",
+                    action: PaletteAction::SetShader(ShaderPreset::Thermal),
                 },
                 PaletteItem {
                     title: "Theme: Steezy Vice",

@@ -10,6 +10,7 @@ pub struct Tab {
     pub title: String,
     pub split_tree: SplitNode,
     pub focused_pane: PaneId,
+    pub zoomed_pane: Option<PaneId>,
 }
 
 impl Tab {
@@ -19,8 +20,58 @@ impl Tab {
             title: format!("tab-{id}"),
             split_tree: SplitNode::Leaf(root_pane),
             focused_pane: root_pane,
+            zoomed_pane: None,
         }
     }
+
+    pub fn layouts(&self, area: Rect, gap: f32) -> Vec<(PaneId, Rect)> {
+        if let Some(z) = self.zoomed_pane {
+            return vec![(z, area)];
+        }
+        let mut out = Vec::new();
+        self.split_tree.collect_layouts(area, gap, &mut out);
+        out
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusDir {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// Find the closest pane in `dir` relative to `current` from `layouts`.
+pub fn find_neighbor_pane(layouts: &[(PaneId, Rect)], current: PaneId, dir: FocusDir) -> Option<PaneId> {
+    let cur_rect = layouts.iter().find(|(id, _)| *id == current)?.1;
+    let cx = cur_rect.x + cur_rect.w * 0.5;
+    let cy = cur_rect.y + cur_rect.h * 0.5;
+
+    let mut best: Option<(f32, PaneId)> = None;
+    for &(id, r) in layouts {
+        if id == current {
+            continue;
+        }
+        let nx = r.x + r.w * 0.5;
+        let ny = r.y + r.h * 0.5;
+        let dx = nx - cx;
+        let dy = ny - cy;
+        let valid = match dir {
+            FocusDir::Left => dx < -1.0,
+            FocusDir::Right => dx > 1.0,
+            FocusDir::Up => dy < -1.0,
+            FocusDir::Down => dy > 1.0,
+        };
+        if !valid {
+            continue;
+        }
+        let dist = dx * dx + dy * dy;
+        if best.is_none_or(|(b, _)| dist < b) {
+            best = Some((dist, id));
+        }
+    }
+    best.map(|(_, id)| id)
 }
 
 impl fmt::Display for PaneId {
@@ -361,5 +412,24 @@ mod tests {
         let mut layouts = Vec::new();
         root.collect_layouts(area, 4.0, &mut layouts);
         assert!(layouts[0].1.w > 650.0);
+    }
+
+    #[test]
+    fn directional_focus_picks_neighbor_pane() {
+        let mut root = SplitNode::Leaf(PaneId(1));
+        root.split_pane(PaneId(1), PaneId(2), SplitDir::Horizontal);
+        let mut layouts = Vec::new();
+        root.collect_layouts(
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 1000.0,
+                h: 600.0,
+            },
+            4.0,
+            &mut layouts,
+        );
+        assert_eq!(find_neighbor_pane(&layouts, PaneId(1), FocusDir::Right), Some(PaneId(2)));
+        assert_eq!(find_neighbor_pane(&layouts, PaneId(2), FocusDir::Left), Some(PaneId(1)));
     }
 }

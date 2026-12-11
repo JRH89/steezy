@@ -3,7 +3,7 @@ use crate::hivemind::{
     build_worktree_agent_cmd, detect_agent_state, load_hive_tasks, HivemindAgentEntry,
 };
 use crate::palette::{CommandPalette, PaletteAction};
-use crate::pane::{PaneId, Rect, SplitDir, Tab};
+use crate::pane::{find_neighbor_pane, FocusDir, PaneId, Rect, SplitDir, Tab};
 use crate::renderer::{
     HivemindView, OverviewCard, PaneRenderInput, PhysicsCursor, PostUniforms, Renderer, TabBarItem,
     HIVEMIND_SIDEBAR_W, TAB_BAR_H,
@@ -46,6 +46,7 @@ pub struct App {
     smart_install: SmartInstallOverlay,
     overview_open: bool,
     hivemind_open: bool,
+    broadcast_input: bool,
     next_worktree_id: u64,
     dragging_divider: Option<(Vec<bool>, SplitDir, Rect)>,
     modifiers: ModifiersState,
@@ -93,6 +94,7 @@ impl App {
             smart_install: SmartInstallOverlay::new(),
             overview_open: false,
             hivemind_open: false,
+            broadcast_input: false,
             next_worktree_id: 1,
             dragging_divider: None,
             modifiers: ModifiersState::empty(),
@@ -110,6 +112,61 @@ impl App {
             success_pulse: 0.0,
             toast: None,
         }
+    }
+
+    fn toggle_pane_zoom(&mut self) {
+        let tab = &mut self.tabs[self.active_tab];
+        if tab.zoomed_pane.is_some() {
+            tab.zoomed_pane = None;
+            self.relayout_active_tab();
+            self.show_toast("Pane Zoom: OFF");
+        } else {
+            tab.zoomed_pane = Some(tab.focused_pane);
+            self.relayout_active_tab();
+            self.show_toast("Pane Zoom: MAXIMIZED");
+        }
+    }
+
+    fn toggle_broadcast(&mut self) {
+        self.broadcast_input = !self.broadcast_input;
+        self.show_toast(if self.broadcast_input {
+            "BROADCAST INPUT: ALL PANES"
+        } else {
+            "Broadcast Input: OFF"
+        });
+    }
+
+    fn focus_direction(&mut self, dir: FocusDir) {
+        let area = self.content_area();
+        let tab = &mut self.tabs[self.active_tab];
+        if tab.zoomed_pane.is_some() {
+            return;
+        }
+        let layouts = tab.layouts(area, 4.0);
+        if let Some(next_id) = find_neighbor_pane(&layouts, tab.focused_pane, dir) {
+            tab.focused_pane = next_id;
+            self.request_redraw();
+        }
+    }
+
+    fn apply_layout_dev3(&mut self) {
+        self.tabs[self.active_tab].zoomed_pane = None;
+        self.split_focused(SplitDir::Horizontal);
+        self.split_focused(SplitDir::Vertical);
+        self.show_toast("Layout: 3-Pane Dev");
+    }
+
+    fn apply_layout_quad(&mut self) {
+        self.tabs[self.active_tab].zoomed_pane = None;
+        let first = self.focused_pane();
+        self.split_focused(SplitDir::Horizontal);
+        let right = self.focused_pane();
+        self.tabs[self.active_tab].focused_pane = first;
+        self.split_focused(SplitDir::Vertical);
+        self.tabs[self.active_tab].focused_pane = right;
+        self.split_focused(SplitDir::Vertical);
+        self.tabs[self.active_tab].focused_pane = first;
+        self.show_toast("Layout: 2x2 Quad Grid");
     }
 
     fn toggle_hivemind(&mut self) {
@@ -234,10 +291,7 @@ impl App {
         let cell_w = renderer.cell_w;
         let cell_h = renderer.cell_h;
         let area = self.content_area();
-        let mut layouts = Vec::new();
-        self.tabs[self.active_tab]
-            .split_tree
-            .collect_layouts(area, 4.0, &mut layouts);
+        let layouts = self.tabs[self.active_tab].layouts(area, 4.0);
         let pad = self.config.padding_px * 2.0;
         for (id, rect) in layouts {
             if let Some(pane) = self.panes.get_mut(&id) {
@@ -374,6 +428,18 @@ impl App {
             }
             PaletteAction::ToggleHivemind => {
                 self.toggle_hivemind();
+            }
+            PaletteAction::TogglePaneZoom => {
+                self.toggle_pane_zoom();
+            }
+            PaletteAction::ToggleBroadcast => {
+                self.toggle_broadcast();
+            }
+            PaletteAction::LayoutDev3 => {
+                self.apply_layout_dev3();
+            }
+            PaletteAction::LayoutQuad2x2 => {
+                self.apply_layout_quad();
             }
             PaletteAction::SpawnAgentWorktree(agent) => {
                 self.spawn_agent_worktree(agent);
@@ -641,6 +707,17 @@ impl App {
                     self.request_redraw();
                     return;
                 }
+                let dir = match code {
+                    KeyCode::ArrowLeft => Some(FocusDir::Left),
+                    KeyCode::ArrowRight => Some(FocusDir::Right),
+                    KeyCode::ArrowUp => Some(FocusDir::Up),
+                    KeyCode::ArrowDown => Some(FocusDir::Down),
+                    _ => None,
+                };
+                if let Some(d) = dir {
+                    self.focus_direction(d);
+                    return;
+                }
             }
         }
 
@@ -679,6 +756,14 @@ impl App {
                     }
                     KeyCode::KeyH => {
                         self.toggle_hivemind();
+                        return;
+                    }
+                    KeyCode::KeyZ => {
+                        self.toggle_pane_zoom();
+                        return;
+                    }
+                    KeyCode::KeyM => {
+                        self.toggle_broadcast();
                         return;
                     }
                     KeyCode::KeyB => {
@@ -767,20 +852,37 @@ impl App {
         }
 
         let focused = self.focused_pane();
-        let Some(pane) = self.panes.get_mut(&focused) else {
-            return;
+        let (app_cursor, kitty_disambiguate) = {
+            let Some(pane) = self.panes.get(&focused) else {
+                return;
+            };
+            let mode = *pane.term.lock().mode();
+            (
+                mode.contains(TermMode::APP_CURSOR),
+                mode.contains(TermMode::DISAMBIGUATE_ESC_CODES),
+            )
         };
-
-        let mode = *pane.term.lock().mode();
-        let app_cursor = mode.contains(TermMode::APP_CURSOR);
-        let kitty_disambiguate = mode.contains(TermMode::DISAMBIGUATE_ESC_CODES);
         let bytes = encode_key_event(event, self.modifiers, app_cursor, kitty_disambiguate);
         if !bytes.is_empty() {
-            if bytes == b"\r" {
-                pane.record_enter();
+            if self.broadcast_input {
+                let mut ids = Vec::new();
+                self.tabs[self.active_tab].split_tree.pane_ids(&mut ids);
+                for id in ids {
+                    if let Some(p) = self.panes.get_mut(&id) {
+                        if bytes == b"\r" {
+                            p.record_enter();
+                        }
+                        p.clear_selection();
+                        p.send_bytes(bytes.clone());
+                    }
+                }
+            } else if let Some(pane) = self.panes.get_mut(&focused) {
+                if bytes == b"\r" {
+                    pane.record_enter();
+                }
+                pane.clear_selection();
+                pane.send_bytes(bytes);
             }
-            pane.clear_selection();
-            pane.send_bytes(bytes);
             self.keystroke_pulse = 1.0;
             self.request_redraw();
         }
@@ -1128,10 +1230,7 @@ impl ApplicationHandler<AppEvent> for App {
                     return;
                 };
                 let size = window.inner_size();
-                let mut layouts = Vec::new();
-                self.tabs[self.active_tab]
-                    .split_tree
-                    .collect_layouts(area, 4.0, &mut layouts);
+                let layouts = self.tabs[self.active_tab].layouts(area, 4.0);
 
                 let mut snapshots: Vec<(PaneId, Rect, PaneSnapshot)> =
                     Vec::with_capacity(layouts.len());
@@ -1151,6 +1250,9 @@ impl ApplicationHandler<AppEvent> for App {
                             | ShaderPreset::MatrixRain
                             | ShaderPreset::SynthwaveGrid
                             | ShaderPreset::Vortex
+                            | ShaderPreset::CyberGlitch
+                            | ShaderPreset::Aurora
+                            | ShaderPreset::Thermal
                     );
 
                 if let Some((_, rect, snap)) = snapshots.iter().find(|(id, _, _)| *id == focused) {
@@ -1306,6 +1408,16 @@ impl ApplicationHandler<AppEvent> for App {
                     None
                 };
 
+                let mux_badge = match (
+                    self.tabs[self.active_tab].zoomed_pane.is_some(),
+                    self.broadcast_input,
+                ) {
+                    (true, true) => "ZOOM + BROADCAST",
+                    (true, false) => "ZOOMED",
+                    (false, true) => "BROADCAST",
+                    (false, false) => "",
+                };
+
                 renderer.render(
                     &self.config,
                     &self.theme,
@@ -1317,6 +1429,7 @@ impl ApplicationHandler<AppEvent> for App {
                     &self.smart_install,
                     overview_cards.as_deref(),
                     hivemind_view.as_ref(),
+                    mux_badge,
                     toast_view,
                     uniforms,
                 );

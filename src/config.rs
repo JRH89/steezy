@@ -15,12 +15,15 @@ pub enum ShaderPreset {
     MatrixRain,
     SynthwaveGrid,
     Vortex,
+    CyberGlitch,
+    Aurora,
+    Thermal,
     Custom,
 }
 
 #[allow(dead_code)]
 impl ShaderPreset {
-    pub const ALL: [ShaderPreset; 9] = [
+    pub const ALL: [ShaderPreset; 12] = [
         ShaderPreset::Clean,
         ShaderPreset::Crt,
         ShaderPreset::NeonBloom,
@@ -30,6 +33,9 @@ impl ShaderPreset {
         ShaderPreset::MatrixRain,
         ShaderPreset::SynthwaveGrid,
         ShaderPreset::Vortex,
+        ShaderPreset::CyberGlitch,
+        ShaderPreset::Aurora,
+        ShaderPreset::Thermal,
     ];
 
     pub fn label(self) -> &'static str {
@@ -43,6 +49,9 @@ impl ShaderPreset {
             ShaderPreset::MatrixRain => "Matrix Rain",
             ShaderPreset::SynthwaveGrid => "Synthwave Grid",
             ShaderPreset::Vortex => "Vortex",
+            ShaderPreset::CyberGlitch => "Cyber Glitch",
+            ShaderPreset::Aurora => "Aurora",
+            ShaderPreset::Thermal => "Thermal",
             ShaderPreset::Custom => "Custom WGSL",
         }
     }
@@ -57,7 +66,10 @@ impl ShaderPreset {
             ShaderPreset::Hyperspace => ShaderPreset::MatrixRain,
             ShaderPreset::MatrixRain => ShaderPreset::SynthwaveGrid,
             ShaderPreset::SynthwaveGrid => ShaderPreset::Vortex,
-            ShaderPreset::Vortex => ShaderPreset::Clean,
+            ShaderPreset::Vortex => ShaderPreset::CyberGlitch,
+            ShaderPreset::CyberGlitch => ShaderPreset::Aurora,
+            ShaderPreset::Aurora => ShaderPreset::Thermal,
+            ShaderPreset::Thermal => ShaderPreset::Clean,
             ShaderPreset::Custom => ShaderPreset::Clean,
         }
     }
@@ -380,6 +392,9 @@ mod tests {
             ShaderPreset::MatrixRain,
             ShaderPreset::SynthwaveGrid,
             ShaderPreset::Vortex,
+            ShaderPreset::CyberGlitch,
+            ShaderPreset::Aurora,
+            ShaderPreset::Thermal,
             ShaderPreset::Clean,
         ] {
             s = s.next();

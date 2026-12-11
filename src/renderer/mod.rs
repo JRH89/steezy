@@ -503,6 +503,9 @@ impl Renderer {
             (ShaderPreset::MatrixRain, include_str!("../shaders/post_matrix.wgsl")),
             (ShaderPreset::SynthwaveGrid, include_str!("../shaders/post_synthwave.wgsl")),
             (ShaderPreset::Vortex, include_str!("../shaders/post_vortex.wgsl")),
+            (ShaderPreset::CyberGlitch, include_str!("../shaders/post_glitch.wgsl")),
+            (ShaderPreset::Aurora, include_str!("../shaders/post_aurora.wgsl")),
+            (ShaderPreset::Thermal, include_str!("../shaders/post_thermal.wgsl")),
         ] {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(preset.label()),
@@ -733,6 +736,7 @@ impl Renderer {
         smart_install: &SmartInstallOverlay,
         overview_cards: Option<&[OverviewCard<'_>]>,
         hivemind: Option<&HivemindView<'_>>,
+        mux_badge: &str,
         toast: Option<(&str, f32)>,
         uniforms: PostUniforms,
     ) {
@@ -1248,11 +1252,20 @@ impl Renderer {
             None
         };
 
-        let hud_text = format!(
-            " {}  |  {}  |  Ctrl+Shift+P ",
-            config.shader.label(),
-            theme.name
-        );
+        let hud_text = if mux_badge.is_empty() {
+            format!(
+                " {}  |  {}  |  Ctrl+Shift+P ",
+                config.shader.label(),
+                theme.name
+            )
+        } else {
+            format!(
+                " {}  |  {}  |  {}  |  Ctrl+Shift+P ",
+                mux_badge,
+                config.shader.label(),
+                theme.name
+            )
+        };
         let hud_w = (hud_text.len() as f32 * 7.6).min((sw - 20.0).max(120.0));
         let hud_x = (sw - hud_w - 8.0).max(8.0);
         let hud_y = 4.0;
