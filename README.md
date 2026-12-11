@@ -20,7 +20,7 @@ cargo install --path .
 
 ### npm
 ```bash
-npm install -g steezy
+npm install -g steezy-term
 ```
 
 ### Arch Linux (`pacman` / `makepkg` / AUR)
