@@ -1,4 +1,5 @@
 use crate::arcade::ArcadeTracker;
+use crate::cmd_fx::match_command_fx;
 use crate::config::{Config, ShaderPreset, Theme};
 use crate::editor::{EditorKey, SteezyEditor};
 use crate::hivemind::{
@@ -68,6 +69,7 @@ pub struct App {
     manual_screensaver: bool,
     shitshow_mode: bool,
     last_shitshow_swap: Instant,
+    fx_override: Option<(ShaderPreset, Instant)>,
     typed_line: String,
     keystroke_pulse: f32,
     error_pulse: f32,
@@ -133,6 +135,7 @@ impl App {
             manual_screensaver: false,
             shitshow_mode: false,
             last_shitshow_swap: now,
+            fx_override: None,
             typed_line: String::new(),
             keystroke_pulse: 0.0,
             error_pulse: 0.0,
@@ -581,6 +584,13 @@ impl App {
                     if self.config.error_shake { "ON" } else { "OFF" }
                 ));
             }
+            PaletteAction::ToggleCommandFx => {
+                self.config.command_fx = !self.config.command_fx;
+                self.show_toast(format!(
+                    "Command FX: {}",
+                    if self.config.command_fx { "ON" } else { "OFF" }
+                ));
+            }
             PaletteAction::TriggerScreensaver => {
                 self.manual_screensaver = true;
             }
@@ -979,6 +989,16 @@ impl App {
                             pane.send_bytes(b"\x15".to_vec()); // Ctrl+U clears the line cleanly
                         }
                         return;
+                    }
+                    if self.config.command_fx && !self.shitshow_mode {
+                        if let Some(burst) = match_command_fx(&word) {
+                            let until = Instant::now()
+                                + std::time::Duration::from_secs_f32(burst.duration_secs);
+                            self.fx_override = Some((burst.shader, until));
+                            self.error_pulse = self.error_pulse.max(burst.error_pulse);
+                            self.success_pulse = self.success_pulse.max(burst.success_pulse);
+                            self.show_toast(burst.toast);
+                        }
                     }
                 } else if bytes == b"\x7f" {
                     self.typed_line.pop();
@@ -1450,6 +1470,17 @@ impl ApplicationHandler<AppEvent> for App {
                     self.keystroke_pulse = 1.0;
                 }
 
+                let fx_shader_override = if let Some((sh, until)) = self.fx_override {
+                    if now < until {
+                        Some(sh)
+                    } else {
+                        self.fx_override = None;
+                        None
+                    }
+                } else {
+                    None
+                };
+
                 let screensaver_active = self.manual_screensaver
                     || (self.config.screensaver_secs > 0.0
                         && now.duration_since(self.last_activity).as_secs_f32()
@@ -1460,6 +1491,7 @@ impl ApplicationHandler<AppEvent> for App {
                     || self.success_pulse > 0.005
                     || screensaver_active
                     || self.shitshow_mode
+                    || fx_shader_override.is_some()
                     || matches!(
                         self.config.shader,
                         ShaderPreset::AcidTrip
@@ -1690,6 +1722,7 @@ impl ApplicationHandler<AppEvent> for App {
                     &mux_badge,
                     shake_offset,
                     screensaver_active,
+                    fx_shader_override,
                     toast_view,
                     uniforms,
                 );

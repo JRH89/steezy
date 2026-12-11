@@ -31,6 +31,7 @@ pub enum PaletteAction {
     ToggleCommandBlocks,
     ToggleArcadeMode,
     ToggleErrorShake,
+    ToggleCommandFx,
     TriggerScreensaver,
     ToggleShitshow,
     ReloadConfig,
@@ -304,6 +305,11 @@ impl CommandPalette {
                     title: "Arcade: Toggle Combo & WPM Meter",
                     subtitle: "Live typing speed & combo counter in HUD",
                     action: PaletteAction::ToggleArcadeMode,
+                },
+                PaletteItem {
+                    title: "Effect: Toggle Command-Triggered FX (mkdir, rm, git, cd)",
+                    subtitle: "GPU shader bursts on shell commands",
+                    action: PaletteAction::ToggleCommandFx,
                 },
                 PaletteItem {
                     title: "Effect: Toggle Screen Shake on Command Error",

@@ -746,6 +746,7 @@ impl Renderer {
         mux_badge: &str,
         shake_offset: [f32; 2],
         screensaver_active: bool,
+        fx_shader_override: Option<ShaderPreset>,
         toast: Option<(&str, f32)>,
         uniforms: PostUniforms,
     ) {
@@ -2273,6 +2274,8 @@ impl Renderer {
 
             let active_preset = if screensaver_active {
                 ShaderPreset::Screensaver
+            } else if let Some(ov) = fx_shader_override {
+                ov
             } else {
                 config.shader
             };

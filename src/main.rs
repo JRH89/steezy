@@ -2,6 +2,7 @@ mod app;
 mod arcade;
 mod banner;
 mod blocks;
+mod cmd_fx;
 mod config;
 mod editor;
 mod hivemind;
