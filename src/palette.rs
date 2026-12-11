@@ -6,6 +6,7 @@ pub enum PaletteAction {
     NextTab,
     ToggleOverview,
     ToggleHivemind,
+    ToggleEditor,
     TogglePaneZoom,
     ToggleBroadcast,
     LayoutDev3,
@@ -88,6 +89,11 @@ impl CommandPalette {
                     title: "Tab: Next Tab",
                     subtitle: "Ctrl+Shift+Tab",
                     action: PaletteAction::NextTab,
+                },
+                PaletteItem {
+                    title: "Editor: Toggle Steezy Modal Editor (Neovim Mode)",
+                    subtitle: "Ctrl+Shift+O (or run `stz <file>`)",
+                    action: PaletteAction::ToggleEditor,
                 },
                 PaletteItem {
                     title: "Multiplexer: Toggle Pane Zoom (Maximize)",

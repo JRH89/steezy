@@ -1,5 +1,6 @@
 use crate::arcade::ArcadeTracker;
 use crate::config::{Config, ShaderPreset, Theme};
+use crate::editor::{EditorKey, SteezyEditor};
 use crate::hivemind::{
     build_worktree_agent_cmd, detect_agent_state, load_hive_tasks, HivemindAgentEntry,
 };
@@ -45,6 +46,8 @@ pub struct App {
     palette: CommandPalette,
     search: SearchOverlay,
     smart_install: SmartInstallOverlay,
+    editor: SteezyEditor,
+    standalone_editor: bool,
     overview_open: bool,
     hivemind_open: bool,
     broadcast_input: bool,
@@ -79,9 +82,18 @@ impl App {
         working_dir: Option<PathBuf>,
         initial_cmd: Option<Vec<String>>,
         attach_session: Option<String>,
+        edit_file: Option<PathBuf>,
+        edit_scratch: bool,
     ) -> Self {
         let theme = config.active_theme();
         let now = Instant::now();
+        let mut editor = SteezyEditor::new();
+        let standalone_editor = edit_file.is_some() || edit_scratch;
+        if let Some(ref path) = edit_file {
+            editor.open_file(path);
+        } else if edit_scratch {
+            editor.open_scratch();
+        }
         Self {
             proxy,
             config,
@@ -99,6 +111,8 @@ impl App {
             palette: CommandPalette::new(),
             search: SearchOverlay::new(),
             smart_install: SmartInstallOverlay::new(),
+            editor,
+            standalone_editor,
             overview_open: false,
             hivemind_open: false,
             broadcast_input: false,
@@ -484,6 +498,13 @@ impl App {
             PaletteAction::ToggleHivemind => {
                 self.toggle_hivemind();
             }
+            PaletteAction::ToggleEditor => {
+                if self.editor.open {
+                    self.editor.open = false;
+                } else {
+                    self.editor.open_scratch();
+                }
+            }
             PaletteAction::TogglePaneZoom => {
                 self.toggle_pane_zoom();
             }
@@ -833,6 +854,15 @@ impl App {
                         self.toggle_hivemind();
                         return;
                     }
+                    KeyCode::KeyO => {
+                        if self.editor.open {
+                            self.editor.open = false;
+                        } else {
+                            self.editor.open_scratch();
+                        }
+                        self.request_redraw();
+                        return;
+                    }
                     KeyCode::KeyZ => {
                         self.toggle_pane_zoom();
                         return;
@@ -1100,6 +1130,57 @@ impl ApplicationHandler<AppEvent> for App {
                         self.handle_search_key(&event);
                     } else if self.smart_install.open {
                         self.handle_smart_install_key(&event);
+                    } else if self.editor.open {
+                        let ctrl = self.modifiers.control_key();
+                        let shift = self.modifiers.shift_key();
+                        if ctrl && shift {
+                            if let PhysicalKey::Code(KeyCode::KeyP) = event.physical_key {
+                                self.palette.toggle();
+                                self.request_redraw();
+                                return;
+                            }
+                            if let PhysicalKey::Code(KeyCode::KeyS) = event.physical_key {
+                                self.config.shader = self.config.shader.next();
+                                self.show_toast(format!("Shader: {}", self.config.shader.label()));
+                                return;
+                            }
+                            if let PhysicalKey::Code(KeyCode::KeyO) = event.physical_key {
+                                self.editor.open = false;
+                                if self.standalone_editor {
+                                    event_loop.exit();
+                                }
+                                self.request_redraw();
+                                return;
+                            }
+                        }
+                        let (ch, special) = match &event.logical_key {
+                            Key::Named(NamedKey::Escape) => (None, EditorKey::Escape),
+                            Key::Named(NamedKey::Enter) => (None, EditorKey::Enter),
+                            Key::Named(NamedKey::Backspace) => (None, EditorKey::Backspace),
+                            Key::Named(NamedKey::Tab) => (None, EditorKey::Tab),
+                            Key::Named(NamedKey::ArrowLeft) => (None, EditorKey::Left),
+                            Key::Named(NamedKey::ArrowRight) => (None, EditorKey::Right),
+                            Key::Named(NamedKey::ArrowUp) => (None, EditorKey::Up),
+                            Key::Named(NamedKey::ArrowDown) => (None, EditorKey::Down),
+                            _ => {
+                                let c = event
+                                    .text
+                                    .as_deref()
+                                    .and_then(|s| s.chars().next())
+                                    .or_else(|| match &event.logical_key {
+                                        Key::Character(s) => s.chars().next(),
+                                        _ => None,
+                                    });
+                                (c, EditorKey::Char)
+                            }
+                        };
+                        let should_close = self.editor.handle_key(ch, special, ctrl);
+                        self.arcade.record_keystroke(Instant::now());
+                        self.keystroke_pulse = 1.0;
+                        if should_close && self.standalone_editor {
+                            event_loop.exit();
+                        }
+                        self.request_redraw();
                     } else if self.overview_open {
                         if matches!(event.logical_key, Key::Named(NamedKey::Escape | NamedKey::Enter)) {
                             self.overview_open = false;
@@ -1392,7 +1473,25 @@ impl ApplicationHandler<AppEvent> for App {
                             | ShaderPreset::Blacklight
                     );
 
-                if let Some((_, rect, snap)) = snapshots.iter().find(|(id, _, _)| *id == focused) {
+                if self.editor.open {
+                    let vis_rows = (((size.height as f32 - TAB_BAR_H - 42.0) / renderer.cell_h)
+                        .floor() as usize)
+                        .max(1);
+                    self.editor.ensure_visible(vis_rows);
+                    let tx = 58.0 + 10.0 + self.editor.cursor_col as f32 * renderer.cell_w;
+                    let ty = TAB_BAR_H
+                        + 8.0
+                        + (self.editor.cursor_row.saturating_sub(self.editor.scroll_row)) as f32
+                            * renderer.cell_h;
+                    if self
+                        .cursor_phys
+                        .step(tx, ty, dt, self.config.physics_cursor)
+                    {
+                        animating = true;
+                    }
+                } else if let Some((_, rect, snap)) =
+                    snapshots.iter().find(|(id, _, _)| *id == focused)
+                {
                     if let Some((c_col, c_row, _)) = snap.cursor {
                         let tx = rect.x + self.config.padding_px + c_col as f32 * renderer.cell_w;
                         let ty = rect.y + self.config.padding_px + c_row as f32 * renderer.cell_h;
@@ -1580,6 +1679,11 @@ impl ApplicationHandler<AppEvent> for App {
                     &self.smart_install,
                     overview_cards.as_deref(),
                     hivemind_view.as_ref(),
+                    if self.editor.open {
+                        Some(&self.editor)
+                    } else {
+                        None
+                    },
                     &mux_badge,
                     shake_offset,
                     screensaver_active,

@@ -1,5 +1,6 @@
 use crate::blocks::BlockStatus;
 use crate::config::{Config, Rgba, ShaderPreset, Theme};
+use crate::editor::{highlight_line, EditorMode, SteezyEditor};
 use crate::hivemind::{AgentStatus, HiveTaskSummary, HivemindAgentEntry};
 use crate::kitty_gfx::KittyImageStore;
 use crate::palette::CommandPalette;
@@ -740,6 +741,7 @@ impl Renderer {
         smart_install: &SmartInstallOverlay,
         overview_cards: Option<&[OverviewCard<'_>]>,
         hivemind: Option<&HivemindView<'_>>,
+        editor: Option<&SteezyEditor>,
         mux_badge: &str,
         shake_offset: [f32; 2],
         screensaver_active: bool,
@@ -775,6 +777,170 @@ impl Renderer {
         let pad = config.padding_px;
 
         let multi_pane = panes.len() > 1;
+        if let Some(ed) = editor {
+            let sw = self.surface_config.width as f32;
+            let sh = self.surface_config.height as f32;
+            let ed_rect = Rect {
+                x: 0.0,
+                y: TAB_BAR_H,
+                w: sw,
+                h: (sh - TAB_BAR_H).max(1.0),
+            };
+            let status_h = 26.0;
+            let gutter_w = 58.0;
+            let code_top = TAB_BAR_H + 8.0 + shake_offset[1];
+            let code_left = gutter_w + 10.0 + shake_offset[0];
+            let visible_rows = (((sh - TAB_BAR_H - status_h - 16.0) / self.cell_h).floor() as usize).max(1);
+
+            // Background & gutter
+            bg_quads.push(QuadInstance {
+                rect: [ed_rect.x, ed_rect.y, ed_rect.w, ed_rect.h],
+                color: theme.background.to_linear_array(),
+            });
+            bg_quads.push(QuadInstance {
+                rect: [0.0, TAB_BAR_H, gutter_w, (sh - TAB_BAR_H - status_h).max(1.0)],
+                color: Rgba::from_u8(10, 9, 18, 240).to_linear_array(),
+            });
+
+            let ext = ed.extension();
+            let primary_family = if self.primary_font_family == "monospace" {
+                Family::Monospace
+            } else {
+                Family::Name(&self.primary_font_family)
+            };
+
+            for vis_r in 0..visible_rows {
+                let line_idx = ed.scroll_row + vis_r;
+                if line_idx >= ed.lines.len() {
+                    break;
+                }
+                let ry = code_top + vis_r as f32 * self.cell_h;
+                if line_idx == ed.cursor_row {
+                    bg_quads.push(QuadInstance {
+                        rect: [gutter_w, ry, (sw - gutter_w).max(1.0), self.cell_h],
+                        color: Rgba::from_u8(34, 30, 56, 160).to_linear_array(),
+                    });
+                }
+
+                // Line number
+                let mut lnbuf = Buffer::new(&mut self.font_system, metrics);
+                lnbuf.set_size(&mut self.font_system, Some(gutter_w - 8.0), Some(self.cell_h + 2.0));
+                lnbuf.set_text(
+                    &mut self.font_system,
+                    &format!("{:>4}", line_idx + 1),
+                    Attrs::new().family(primary_family).color(to_glyphon_color(
+                        if line_idx == ed.cursor_row {
+                            theme.accent
+                        } else {
+                            theme.ansi[8]
+                        },
+                    )),
+                    Shaping::Basic,
+                );
+                lnbuf.shape_until_scroll(&mut self.font_system, false);
+                term_buffers.push((lnbuf, 6.0, ry, ed_rect));
+
+                // Syntax-highlighted code line
+                let line_text = &ed.lines[line_idx];
+                if !line_text.is_empty() {
+                    let spans = highlight_line(line_text, ext, theme);
+                    let built: Vec<(String, Attrs)> = spans
+                        .into_iter()
+                        .map(|(txt, col)| {
+                            (
+                                txt,
+                                Attrs::new().family(primary_family).color(to_glyphon_color(col)),
+                            )
+                        })
+                        .collect();
+                    let span_refs: Vec<(&str, Attrs)> =
+                        built.iter().map(|(s, a)| (s.as_str(), a.clone())).collect();
+                    let mut cbuf = Buffer::new(&mut self.font_system, metrics);
+                    cbuf.set_size(
+                        &mut self.font_system,
+                        Some((sw - code_left - 12.0).max(40.0)),
+                        Some(self.cell_h + 4.0),
+                    );
+                    cbuf.set_rich_text(
+                        &mut self.font_system,
+                        span_refs,
+                        Attrs::new().family(primary_family),
+                        Shaping::Advanced,
+                    );
+                    cbuf.shape_until_scroll(&mut self.font_system, false);
+                    term_buffers.push((cbuf, code_left, ry, ed_rect));
+                }
+            }
+
+            // Editor cursor
+            let cw = if ed.mode == EditorMode::Insert { 2.0 } else { self.cell_w };
+            let mut ccol = theme.cursor;
+            ccol.a = 0.78;
+            bg_quads.push(QuadInstance {
+                rect: [cursor_phys.x, cursor_phys.y, cw, self.cell_h],
+                color: ccol.to_linear_array(),
+            });
+
+            // Bottom Vim status bar
+            let sy = sh - status_h;
+            overlay_quads.push(QuadInstance {
+                rect: [0.0, sy, sw, status_h],
+                color: Rgba::from_u8(16, 14, 28, 250).to_linear_array(),
+            });
+            let mode_col = match ed.mode {
+                EditorMode::Normal => theme.accent,
+                EditorMode::Insert => theme.block_success,
+                EditorMode::Visual => theme.ansi[5],
+                EditorMode::Command | EditorMode::Search => theme.ansi[3],
+            };
+            overlay_quads.push(QuadInstance {
+                rect: [0.0, sy, 92.0, status_h],
+                color: mode_col.to_linear_array(),
+            });
+            let mut mbuf = Buffer::new(&mut self.font_system, Metrics::new(12.0, 18.0));
+            mbuf.set_size(&mut self.font_system, Some(90.0), Some(20.0));
+            mbuf.set_text(
+                &mut self.font_system,
+                &format!(" {} ", ed.mode.label()),
+                Attrs::new()
+                    .family(primary_family)
+                    .weight(Weight::BOLD)
+                    .color(to_glyphon_color(theme.background)),
+                Shaping::Basic,
+            );
+            mbuf.shape_until_scroll(&mut self.font_system, false);
+            overlay_buffers.push((mbuf, 8.0, sy + 4.0, ed_rect));
+
+            let fname = ed
+                .path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .unwrap_or("[scratch]");
+            let dirty_mark = if ed.dirty { " [+]" } else { "" };
+            let right_info = match ed.mode {
+                EditorMode::Command => format!(":{}", ed.command_buf),
+                EditorMode::Search => format!("/{}", ed.search_buf),
+                _ => format!(
+                    "{fname}{dirty_mark}   |   {}   |   Ln {}, Col {}",
+                    ed.status_msg,
+                    ed.cursor_row + 1,
+                    ed.cursor_col + 1
+                ),
+            };
+            let mut ibuf = Buffer::new(&mut self.font_system, Metrics::new(12.0, 18.0));
+            ibuf.set_size(&mut self.font_system, Some((sw - 110.0).max(80.0)), Some(20.0));
+            ibuf.set_text(
+                &mut self.font_system,
+                &right_info,
+                Attrs::new()
+                    .family(primary_family)
+                    .color(to_glyphon_color(theme.foreground)),
+                Shaping::Basic,
+            );
+            ibuf.shape_until_scroll(&mut self.font_system, false);
+            overlay_buffers.push((ibuf, 102.0, sy + 4.0, ed_rect));
+        } else {
         for (pane_idx, pane) in panes.iter().enumerate() {
             // Pane border & subtle focus glow
             let border_col = if pane.focused {
@@ -1178,6 +1344,7 @@ impl Renderer {
                 pbuf.shape_until_scroll(&mut self.font_system, false);
                 overlay_buffers.push((pbuf, px + 2.0, py + 1.0, pane.rect));
             }
+        }
         }
 
         // Top Tab Bar + Shader/Theme HUD badge

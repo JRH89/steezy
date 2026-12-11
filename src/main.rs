@@ -3,6 +3,7 @@ mod arcade;
 mod banner;
 mod blocks;
 mod config;
+mod editor;
 mod hivemind;
 mod kitty_gfx;
 mod palette;
@@ -22,6 +23,8 @@ use winit::event_loop::EventLoop;
 struct CliArgs {
     working_dir: Option<PathBuf>,
     initial_cmd: Option<Vec<String>>,
+    edit_file: Option<PathBuf>,
+    edit_scratch: bool,
     daemon_name: Option<String>,
     attach_name: Option<String>,
     list_sessions: bool,
@@ -30,9 +33,17 @@ struct CliArgs {
 }
 
 fn parse_args() -> CliArgs {
-    let mut args = std::env::args().skip(1);
+    let mut raw_args = std::env::args();
+    let argv0 = raw_args.next().unwrap_or_default();
+    let invoked_as_stz = PathBuf::from(&argv0)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s == "stz");
+    let mut args = raw_args;
     let mut working_dir = None;
     let mut initial_cmd = None;
+    let mut edit_file = None;
+    let mut edit_scratch = invoked_as_stz;
     let mut daemon_name = None;
     let mut attach_name = None;
     let mut list_sessions = false;
@@ -44,6 +55,14 @@ fn parse_args() -> CliArgs {
         } else if arg == "--dir" {
             if let Some(dir) = args.next() {
                 working_dir = Some(PathBuf::from(dir));
+            }
+        } else if let Some(file) = arg.strip_prefix("--edit=") {
+            edit_file = Some(PathBuf::from(file));
+        } else if arg == "--edit" || arg == "edit" {
+            if let Some(file) = args.next() {
+                edit_file = Some(PathBuf::from(file));
+            } else {
+                edit_scratch = true;
             }
         } else if arg == "--sessions" {
             list_sessions = true;
@@ -77,11 +96,15 @@ fn parse_args() -> CliArgs {
                 initial_cmd = Some(rest);
             }
             break;
+        } else if invoked_as_stz && edit_file.is_none() && !arg.starts_with('-') {
+            edit_file = Some(PathBuf::from(arg));
         }
     }
     CliArgs {
         working_dir,
         initial_cmd,
+        edit_file,
+        edit_scratch,
         daemon_name,
         attach_name,
         list_sessions,
@@ -156,7 +179,15 @@ fn main() {
         .build()
         .expect("create winit event loop");
     let proxy = event_loop.create_proxy();
-    let mut app = App::new(proxy, config, cli.working_dir, cli.initial_cmd, cli.attach_name);
+    let mut app = App::new(
+        proxy,
+        config,
+        cli.working_dir,
+        cli.initial_cmd,
+        cli.attach_name,
+        cli.edit_file,
+        cli.edit_scratch,
+    );
     if let Err(e) = event_loop.run_app(&mut app) {
         log::error!("steezy event loop exited with error: {e}");
     }
