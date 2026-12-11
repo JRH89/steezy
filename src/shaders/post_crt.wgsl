@@ -49,26 +49,44 @@ fn rounded_bezel_mask(uv: vec2<f32>, res: vec2<f32>) -> f32 {
     return 1.0 - smoothstep(-0.004, 0.004, d);
 }
 
+// Bright-pass extract from phosphor_glow.txt: sqrt pre-boosts thin glyph strokes.
+fn bright_pass(uv: vec2<f32>, threshold: f32) -> vec3<f32> {
+    let c = textureSample(scene_tex, scene_sampler, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
+    let lum = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let bright = sqrt(max(0.0, lum - threshold));
+    return c * bright;
+}
+
+// 9-tap Gaussian phosphor blur (weights from phosphor_glow.txt).
+fn gaussian_phosphor(uv: vec2<f32>, step_uv: vec2<f32>, threshold: f32) -> vec3<f32> {
+    let w = array<f32, 5>(0.227027, 0.1945946, 0.1216216, 0.054054, 0.016216);
+    var res = bright_pass(uv, threshold) * w[0];
+    for (var i = 1; i < 5; i = i + 1) {
+        let off_h = vec2<f32>(step_uv.x * f32(i), 0.0);
+        let off_v = vec2<f32>(0.0, step_uv.y * f32(i));
+        res = res + (bright_pass(uv + off_h, threshold) + bright_pass(uv - off_h, threshold)) * (w[i] * 0.5);
+        res = res + (bright_pass(uv + off_v, threshold) + bright_pass(uv - off_v, threshold)) * (w[i] * 0.5);
+    }
+    return res;
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var uv = crt_curve(in.uv);
 
-    // Native in-CRT command effects (never un-warps the curved glass!)
+    // Native in-CRT command effects (never un-warps the curved glass)
     let fx = u.fx_pulse;
     let kind = u.fx_kind;
     if (fx > 0.005) {
         if (abs(kind - 3.0) < 0.2) {
-            // cd / warp: smooth curved CRT tube zoom-pulse
             let zoom = 1.0 - 0.028 * sin(fx * 3.14159);
             uv = (uv - 0.5) * zoom + 0.5;
         } else if (abs(kind - 2.0) < 0.2) {
-            // rm / destroy: analog CRT degauss wobble inside the tube
             let degauss = sin(uv.y * 28.0 + u.time * 38.0) * 0.007 * fx;
             uv.x = uv.x + degauss;
         }
     }
 
-    // Subtle horizontal sync jitter on command error
     if (u.error_pulse > 0.01) {
         let sync_tear = sin(uv.y * 42.0 + u.time * 45.0) * 0.003 * u.error_pulse;
         uv.x = uv.x + sync_tear;
@@ -85,7 +103,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     let texel = 1.0 / max(u.resolution, vec2<f32>(1.0));
 
-    // Subtle edge chromatic convergence error (spikes slightly during CRT degauss)
+    // Edge chromatic convergence error
     let edge_r2 = dot(uv * 2.0 - 1.0, uv * 2.0 - 1.0);
     let degauss_ca = select(0.0, 0.0025 * fx, abs(kind - 2.0) < 0.2);
     let ca = (0.0005 + 0.0007 * edge_r2) * (1.0 + 1.4 * u.error_pulse) + degauss_ca;
@@ -95,24 +113,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let a = textureSample(scene_tex, scene_sampler, uv).a;
     var col = vec3<f32>(r, g, b);
 
-    // 2-ring Gaussian phosphor halation (bright glyphs glow softly into dark glass)
-    var bloom = vec3<f32>(0.0);
-    bloom = bloom + textureSample(scene_tex, scene_sampler, clamp(uv + vec2<f32>(texel.x * 2.0, 0.0), vec2<f32>(0.0), vec2<f32>(1.0))).rgb * 0.20;
-    bloom = bloom + textureSample(scene_tex, scene_sampler, clamp(uv - vec2<f32>(texel.x * 2.0, 0.0), vec2<f32>(0.0), vec2<f32>(1.0))).rgb * 0.20;
-    bloom = bloom + textureSample(scene_tex, scene_sampler, clamp(uv + vec2<f32>(texel.x * 4.5, 0.0), vec2<f32>(0.0), vec2<f32>(1.0))).rgb * 0.12;
-    bloom = bloom + textureSample(scene_tex, scene_sampler, clamp(uv - vec2<f32>(texel.x * 4.5, 0.0), vec2<f32>(0.0), vec2<f32>(1.0))).rgb * 0.12;
-    bloom = bloom + textureSample(scene_tex, scene_sampler, clamp(uv + vec2<f32>(0.0, texel.y * 2.2), vec2<f32>(0.0), vec2<f32>(1.0))).rgb * 0.14;
-    bloom = bloom + textureSample(scene_tex, scene_sampler, clamp(uv - vec2<f32>(0.0, texel.y * 2.2), vec2<f32>(0.0), vec2<f32>(1.0))).rgb * 0.14;
-    bloom = bloom + textureSample(scene_tex, scene_sampler, clamp(uv + vec2<f32>(texel.x * 2.5, texel.y * 2.5), vec2<f32>(0.0), vec2<f32>(1.0))).rgb * 0.08;
-    bloom = bloom + textureSample(scene_tex, scene_sampler, clamp(uv - vec2<f32>(texel.x * 2.5, texel.y * 2.5), vec2<f32>(0.0), vec2<f32>(1.0))).rgb * 0.08;
-
-    let bloom_lum = dot(bloom, vec3<f32>(0.2126, 0.7152, 0.0722));
-    col = col + bloom * smoothstep(0.05, 0.65, bloom_lum) * (0.64 + 0.22 * u.keystroke_pulse + 0.35 * fx);
-
-    // Soft phosphor glow around the cursor inside the curved tube
-    let aspect = u.resolution.x / max(u.resolution.y, 1.0);
-    let d_cur = length((uv - u.cursor_pos) * vec2<f32>(aspect, 1.0));
-    col = col + vec3<f32>(0.35, 0.88, 1.0) * exp(-d_cur * 12.0) * (0.09 + 0.12 * u.keystroke_pulse);
+    // Dual-radius phosphor glow (from phosphor_glow.txt):
+    // tight near pass keeps glyph edges legible, wide far pass adds ambient CRT haze.
+    let glow_threshold = 0.08;
+    let glow_near = gaussian_phosphor(uv, texel * 1.25, glow_threshold);
+    let glow_far  = gaussian_phosphor(uv, texel * 3.8, glow_threshold);
+    let near_intensity = 0.48 + 0.18 * u.keystroke_pulse + 0.25 * fx;
+    let far_intensity  = 0.28 + 0.12 * u.keystroke_pulse + 0.20 * fx;
+    col = col + glow_near * near_intensity + glow_far * far_intensity;
 
     // Sony Trinitron RGB aperture-grille phosphor triads
     let px = uv.x * u.resolution.x;
@@ -126,7 +134,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         grille = vec3<f32>(0.84, 0.84, 1.16);
     }
 
-    // Slot-mask subtle horizontal phosphor cell break
     let py = uv.y * u.resolution.y;
     let slot = 0.94 + 0.06 * sin(py * 2.094 + floor(px / 3.0) * 1.57);
     col = col * grille * slot;
@@ -157,7 +164,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    // Subtle glass reflection & vignette
     let vig = 1.0 - 0.16 * edge_r2;
     let glass_glare = exp(-length(uv - vec2<f32>(0.25, 0.18)) * 4.5) * 0.018;
     let phosphor_floor = vec3<f32>(0.012, 0.015, 0.022);
