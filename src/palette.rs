@@ -5,6 +5,8 @@ pub enum PaletteAction {
     NewTab,
     NextTab,
     ToggleOverview,
+    ToggleHivemind,
+    SpawnAgentWorktree(&'static str),
     SplitHorizontal,
     SplitVertical,
     ClosePane,
@@ -78,6 +80,26 @@ impl CommandPalette {
                     title: "Tab: Next Tab",
                     subtitle: "Ctrl+Shift+Tab",
                     action: PaletteAction::NextTab,
+                },
+                PaletteItem {
+                    title: "Hivemind: Toggle Agent Sidebar",
+                    subtitle: "Ctrl+Shift+H",
+                    action: PaletteAction::ToggleHivemind,
+                },
+                PaletteItem {
+                    title: "Hivemind: Spawn Claude in Git Worktree",
+                    subtitle: "Isolated branch + split pane",
+                    action: PaletteAction::SpawnAgentWorktree("claude"),
+                },
+                PaletteItem {
+                    title: "Hivemind: Spawn Codex in Git Worktree",
+                    subtitle: "Isolated branch + split pane",
+                    action: PaletteAction::SpawnAgentWorktree("codex"),
+                },
+                PaletteItem {
+                    title: "Hivemind: Spawn Gemini in Git Worktree",
+                    subtitle: "Isolated branch + split pane",
+                    action: PaletteAction::SpawnAgentWorktree("gemini"),
                 },
                 PaletteItem {
                     title: "Workspace: Spatial Overview (All Tabs & Panes)",

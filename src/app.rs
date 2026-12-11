@@ -1,8 +1,12 @@
 use crate::config::{Config, ShaderPreset, Theme};
+use crate::hivemind::{
+    build_worktree_agent_cmd, detect_agent_state, load_hive_tasks, HivemindAgentEntry,
+};
 use crate::palette::{CommandPalette, PaletteAction};
 use crate::pane::{PaneId, Rect, SplitDir, Tab};
 use crate::renderer::{
-    OverviewCard, PaneRenderInput, PhysicsCursor, PostUniforms, Renderer, TabBarItem, TAB_BAR_H,
+    HivemindView, OverviewCard, PaneRenderInput, PhysicsCursor, PostUniforms, Renderer, TabBarItem,
+    HIVEMIND_SIDEBAR_W, TAB_BAR_H,
 };
 use crate::search::SearchOverlay;
 use crate::smart_install::{
@@ -41,6 +45,8 @@ pub struct App {
     search: SearchOverlay,
     smart_install: SmartInstallOverlay,
     overview_open: bool,
+    hivemind_open: bool,
+    next_worktree_id: u64,
     dragging_divider: Option<(Vec<bool>, SplitDir, Rect)>,
     modifiers: ModifiersState,
     cursor_pos_px: (f64, f64),
@@ -86,6 +92,8 @@ impl App {
             search: SearchOverlay::new(),
             smart_install: SmartInstallOverlay::new(),
             overview_open: false,
+            hivemind_open: false,
+            next_worktree_id: 1,
             dragging_divider: None,
             modifiers: ModifiersState::empty(),
             cursor_pos_px: (0.0, 0.0),
@@ -104,6 +112,27 @@ impl App {
         }
     }
 
+    fn toggle_hivemind(&mut self) {
+        self.hivemind_open = !self.hivemind_open;
+        self.relayout_active_tab();
+        self.show_toast(if self.hivemind_open {
+            "Hivemind Mode: ON"
+        } else {
+            "Hivemind Mode: OFF"
+        });
+    }
+
+    fn spawn_agent_worktree(&mut self, agent: &str) {
+        let wt_id = self.next_worktree_id;
+        self.next_worktree_id += 1;
+        self.split_focused(SplitDir::Horizontal);
+        let cmd = build_worktree_agent_cmd(agent, wt_id);
+        if let Some(pane) = self.panes.get(&self.focused_pane()) {
+            pane.send_bytes(cmd.into_bytes());
+        }
+        self.show_toast(format!("Hivemind: spawned {agent} in worktree #{wt_id}"));
+    }
+
     fn show_toast(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), Instant::now()));
         self.request_redraw();
@@ -114,19 +143,24 @@ impl App {
     }
 
     fn content_area(&self) -> Rect {
+        let left = if self.hivemind_open {
+            HIVEMIND_SIDEBAR_W
+        } else {
+            0.0
+        };
         let Some(w) = self.window.as_ref() else {
             return Rect {
-                x: 0.0,
+                x: left,
                 y: TAB_BAR_H,
-                w: 800.0,
+                w: (800.0 - left).max(1.0),
                 h: 600.0,
             };
         };
         let size = w.inner_size();
         Rect {
-            x: 0.0,
+            x: left,
             y: TAB_BAR_H,
-            w: size.width as f32,
+            w: (size.width as f32 - left).max(1.0),
             h: (size.height as f32 - TAB_BAR_H).max(1.0),
         }
     }
@@ -337,6 +371,12 @@ impl App {
             PaletteAction::NextTab => self.next_tab(),
             PaletteAction::ToggleOverview => {
                 self.overview_open = !self.overview_open;
+            }
+            PaletteAction::ToggleHivemind => {
+                self.toggle_hivemind();
+            }
+            PaletteAction::SpawnAgentWorktree(agent) => {
+                self.spawn_agent_worktree(agent);
             }
             PaletteAction::SplitHorizontal => self.split_focused(SplitDir::Horizontal),
             PaletteAction::SplitVertical => self.split_focused(SplitDir::Vertical),
@@ -635,6 +675,10 @@ impl App {
                     KeyCode::Space => {
                         self.overview_open = !self.overview_open;
                         self.request_redraw();
+                        return;
+                    }
+                    KeyCode::KeyH => {
+                        self.toggle_hivemind();
                         return;
                     }
                     KeyCode::KeyB => {
@@ -959,6 +1003,33 @@ impl ApplicationHandler<AppEvent> for App {
                             }
                         }
 
+                        // Clickable Hivemind sidebar items
+                        if self.hivemind_open && px <= HIVEMIND_SIDEBAR_W && py > TAB_BAR_H {
+                            let agent_hit = self.renderer.as_ref().and_then(|r| {
+                                r.last_hivemind_agent_rects
+                                    .iter()
+                                    .find(|(_, _, rect)| rect.contains(px, py))
+                                    .map(|(t, p, _)| (*t, *p))
+                            });
+                            if let Some((tab_idx, pane_id)) = agent_hit {
+                                self.select_tab(tab_idx);
+                                self.tabs[self.active_tab].focused_pane = pane_id;
+                                self.request_redraw();
+                                return;
+                            }
+                            let spawn_hit = self.renderer.as_ref().and_then(|r| {
+                                r.last_hivemind_spawn_rects
+                                    .iter()
+                                    .find(|(_, rect)| rect.contains(px, py))
+                                    .map(|(cmd, _)| *cmd)
+                            });
+                            if let Some(cmd) = spawn_hit {
+                                self.spawn_agent_worktree(cmd);
+                                return;
+                            }
+                            return;
+                        }
+
                         let area = self.content_area();
                         if let Some((path, dir, rect)) = self.tabs[self.active_tab]
                             .split_tree
@@ -1179,6 +1250,54 @@ impl ApplicationHandler<AppEvent> for App {
                     }
                 });
 
+                let hivemind_agents: Vec<HivemindAgentEntry> = if self.hivemind_open {
+                    let mut list = Vec::new();
+                    for (t_idx, tab) in self.tabs.iter().enumerate() {
+                        let mut ids = Vec::new();
+                        tab.split_tree.pane_ids(&mut ids);
+                        for pid in ids {
+                            if let Some(p) = self.panes.get(&pid) {
+                                let lines: Vec<String> = p
+                                    .collect_searchable_lines()
+                                    .into_iter()
+                                    .take(15)
+                                    .map(|e| e.text)
+                                    .collect();
+                                let (kind, status) = detect_agent_state(&lines, &p.title);
+                                list.push(HivemindAgentEntry {
+                                    tab_idx: t_idx,
+                                    pane_id: pid,
+                                    kind,
+                                    status,
+                                    title: p.title.clone(),
+                                    focused: t_idx == self.active_tab && pid == focused,
+                                });
+                            }
+                        }
+                    }
+                    list
+                } else {
+                    Vec::new()
+                };
+                let hivemind_tasks = if self.hivemind_open {
+                    let dir = self
+                        .working_dir
+                        .clone()
+                        .or_else(|| std::env::current_dir().ok())
+                        .unwrap_or_default();
+                    load_hive_tasks(&dir)
+                } else {
+                    Vec::new()
+                };
+                let hivemind_view = if self.hivemind_open {
+                    Some(HivemindView {
+                        agents: &hivemind_agents,
+                        tasks: &hivemind_tasks,
+                    })
+                } else {
+                    None
+                };
+
                 renderer.render(
                     &self.config,
                     &self.theme,
@@ -1189,6 +1308,7 @@ impl ApplicationHandler<AppEvent> for App {
                     &self.search,
                     &self.smart_install,
                     overview_cards.as_deref(),
+                    hivemind_view.as_ref(),
                     toast_view,
                     uniforms,
                 );

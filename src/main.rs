@@ -2,6 +2,7 @@ mod app;
 mod banner;
 mod blocks;
 mod config;
+mod hivemind;
 mod kitty_gfx;
 mod palette;
 mod pane;

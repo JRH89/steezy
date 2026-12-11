@@ -1,5 +1,6 @@
 use crate::blocks::BlockStatus;
 use crate::config::{Config, Rgba, ShaderPreset, Theme};
+use crate::hivemind::{AgentStatus, HiveTaskSummary, HivemindAgentEntry};
 use crate::kitty_gfx::KittyImageStore;
 use crate::palette::CommandPalette;
 use crate::pane::{PaneId, Rect};
@@ -8,6 +9,12 @@ use crate::smart_install::SmartInstallOverlay;
 use crate::terminal::PaneSnapshot;
 
 pub const TAB_BAR_H: f32 = 30.0;
+pub const HIVEMIND_SIDEBAR_W: f32 = 250.0;
+
+pub struct HivemindView<'a> {
+    pub agents: &'a [HivemindAgentEntry],
+    pub tasks: &'a [HiveTaskSummary],
+}
 
 pub struct TabBarItem<'a> {
     pub title: &'a str,
@@ -178,6 +185,8 @@ pub struct Renderer {
     pub last_tab_rects: Vec<Rect>,
     pub last_new_tab_rect: Option<Rect>,
     pub last_overview_rects: Vec<(usize, Rect)>,
+    pub last_hivemind_agent_rects: Vec<(usize, PaneId, Rect)>,
+    pub last_hivemind_spawn_rects: Vec<(&'static str, Rect)>,
     primary_font_family: String,
     omarchy_faces: Vec<(fontdb::ID, String)>,
 }
@@ -616,6 +625,8 @@ impl Renderer {
             last_tab_rects: Vec::new(),
             last_new_tab_rect: None,
             last_overview_rects: Vec::new(),
+            last_hivemind_agent_rects: Vec::new(),
+            last_hivemind_spawn_rects: Vec::new(),
             primary_font_family,
             omarchy_faces,
         }
@@ -716,6 +727,7 @@ impl Renderer {
         search: &SearchOverlay,
         smart_install: &SmartInstallOverlay,
         overview_cards: Option<&[OverviewCard<'_>]>,
+        hivemind: Option<&HivemindView<'_>>,
         toast: Option<(&str, f32)>,
         uniforms: PostUniforms,
     ) {
@@ -1562,6 +1574,170 @@ impl Renderer {
                     h: ph,
                 },
             ));
+        }
+
+        // Hivemind Mode Sidebar (Ctrl+Shift+H)
+        self.last_hivemind_agent_rects.clear();
+        self.last_hivemind_spawn_rects.clear();
+        if let Some(hm) = hivemind {
+            let sh = self.surface_config.height as f32;
+            let sb_rect = Rect {
+                x: 0.0,
+                y: TAB_BAR_H,
+                w: HIVEMIND_SIDEBAR_W,
+                h: (sh - TAB_BAR_H).max(1.0),
+            };
+            overlay_quads.push(QuadInstance {
+                rect: [sb_rect.x, sb_rect.y, sb_rect.w, sb_rect.h],
+                color: Rgba::from_u8(11, 10, 19, 248).to_linear_array(),
+            });
+            overlay_quads.push(QuadInstance {
+                rect: [HIVEMIND_SIDEBAR_W - 1.0, TAB_BAR_H, 1.0, sb_rect.h],
+                color: theme.border_inactive.to_linear_array(),
+            });
+
+            let mut hbuf = Buffer::new(&mut self.font_system, Metrics::new(12.5, 18.0));
+            hbuf.set_size(&mut self.font_system, Some(HIVEMIND_SIDEBAR_W - 20.0), Some(22.0));
+            hbuf.set_text(
+                &mut self.font_system,
+                "⬡ HIVEMIND AGENTS",
+                Attrs::new()
+                    .family(Family::Monospace)
+                    .weight(Weight::BOLD)
+                    .color(to_glyphon_color(theme.accent)),
+                Shaping::Basic,
+            );
+            hbuf.shape_until_scroll(&mut self.font_system, false);
+            overlay_buffers.push((hbuf, 12.0, TAB_BAR_H + 10.0, sb_rect));
+
+            let mut y = TAB_BAR_H + 38.0;
+            for agent in hm.agents.iter().take(12) {
+                let row_rect = Rect {
+                    x: 8.0,
+                    y,
+                    w: HIVEMIND_SIDEBAR_W - 16.0,
+                    h: 28.0,
+                };
+                self.last_hivemind_agent_rects
+                    .push((agent.tab_idx, agent.pane_id, row_rect));
+
+                if agent.focused {
+                    overlay_quads.push(QuadInstance {
+                        rect: [row_rect.x, row_rect.y, row_rect.w, row_rect.h],
+                        color: Rgba::from_u8(36, 30, 58, 220).to_linear_array(),
+                    });
+                }
+                let st_col = match agent.status {
+                    AgentStatus::Shell => theme.ansi[8],
+                    AgentStatus::Working => theme.block_running,
+                    AgentStatus::NeedsInput => theme.ansi[3],
+                    AgentStatus::Done => theme.block_success,
+                };
+                let name = if agent.kind == crate::hivemind::AgentKind::Shell {
+                    agent.title.as_str()
+                } else {
+                    agent.kind.label()
+                };
+                let label = format!(
+                    "{} {} · {}",
+                    agent.status.glyph(),
+                    name,
+                    agent.status.label()
+                );
+                let mut abuf = Buffer::new(&mut self.font_system, Metrics::new(12.0, 18.0));
+                abuf.set_size(&mut self.font_system, Some(row_rect.w - 12.0), Some(22.0));
+                abuf.set_text(
+                    &mut self.font_system,
+                    &label,
+                    Attrs::new()
+                        .family(Family::Monospace)
+                        .color(to_glyphon_color(st_col)),
+                    Shaping::Basic,
+                );
+                abuf.shape_until_scroll(&mut self.font_system, false);
+                overlay_buffers.push((abuf, row_rect.x + 8.0, y + 5.0, sb_rect));
+                y += 32.0;
+            }
+
+            // Quick Spawn Worktree Agent buttons
+            y += 10.0;
+            let mut sbuf = Buffer::new(&mut self.font_system, Metrics::new(11.5, 16.0));
+            sbuf.set_size(&mut self.font_system, Some(HIVEMIND_SIDEBAR_W - 20.0), Some(18.0));
+            sbuf.set_text(
+                &mut self.font_system,
+                "SPAWN IN WORKTREE",
+                Attrs::new()
+                    .family(Family::Monospace)
+                    .weight(Weight::BOLD)
+                    .color(to_glyphon_color(theme.ansi[8])),
+                Shaping::Basic,
+            );
+            sbuf.shape_until_scroll(&mut self.font_system, false);
+            overlay_buffers.push((sbuf, 12.0, y, sb_rect));
+            y += 22.0;
+
+            for (idx, agent_cmd) in ["claude", "codex", "gemini"].iter().enumerate() {
+                let bx = 10.0 + idx as f32 * 76.0;
+                let brect = Rect {
+                    x: bx,
+                    y,
+                    w: 72.0,
+                    h: 24.0,
+                };
+                self.last_hivemind_spawn_rects.push((*agent_cmd, brect));
+                overlay_quads.push(QuadInstance {
+                    rect: [brect.x, brect.y, brect.w, brect.h],
+                    color: Rgba::from_u8(28, 24, 46, 235).to_linear_array(),
+                });
+                let mut bbuf = Buffer::new(&mut self.font_system, Metrics::new(11.5, 16.0));
+                bbuf.set_size(&mut self.font_system, Some(brect.w), Some(20.0));
+                bbuf.set_text(
+                    &mut self.font_system,
+                    &format!("+ {agent_cmd}"),
+                    Attrs::new()
+                        .family(Family::Monospace)
+                        .color(to_glyphon_color(theme.foreground)),
+                    Shaping::Basic,
+                );
+                bbuf.shape_until_scroll(&mut self.font_system, false);
+                overlay_buffers.push((bbuf, brect.x + 6.0, brect.y + 4.0, sb_rect));
+            }
+
+            if !hm.tasks.is_empty() {
+                y += 38.0;
+                let mut ttitle = Buffer::new(&mut self.font_system, Metrics::new(11.5, 16.0));
+                ttitle.set_size(&mut self.font_system, Some(HIVEMIND_SIDEBAR_W - 20.0), Some(18.0));
+                ttitle.set_text(
+                    &mut self.font_system,
+                    "HIVE TASKS",
+                    Attrs::new()
+                        .family(Family::Monospace)
+                        .weight(Weight::BOLD)
+                        .color(to_glyphon_color(theme.ansi[8])),
+                    Shaping::Basic,
+                );
+                ttitle.shape_until_scroll(&mut self.font_system, false);
+                overlay_buffers.push((ttitle, 12.0, y, sb_rect));
+                y += 20.0;
+
+                for task in hm.tasks.iter().take(6) {
+                    let prefix = if task.done { "●" } else { "○" };
+                    let col = if task.done { theme.block_success } else { theme.foreground };
+                    let mut tkbuf = Buffer::new(&mut self.font_system, Metrics::new(11.5, 16.0));
+                    tkbuf.set_size(&mut self.font_system, Some(HIVEMIND_SIDEBAR_W - 24.0), Some(18.0));
+                    tkbuf.set_text(
+                        &mut self.font_system,
+                        &format!("{prefix} {}", task.title),
+                        Attrs::new()
+                            .family(Family::Monospace)
+                            .color(to_glyphon_color(col)),
+                        Shaping::Basic,
+                    );
+                    tkbuf.shape_until_scroll(&mut self.font_system, false);
+                    overlay_buffers.push((tkbuf, 12.0, y, sb_rect));
+                    y += 20.0;
+                }
+            }
         }
 
         // Spatial Workspace Overview (Ctrl+Shift+Space)
