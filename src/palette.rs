@@ -280,6 +280,16 @@ impl CommandPalette {
                     action: PaletteAction::SetShader(ShaderPreset::Fireworks),
                 },
                 PaletteItem {
+                    title: "Shader: Liquid Gold",
+                    subtitle: "Molten metallic gold sheen & cursor embers",
+                    action: PaletteAction::SetShader(ShaderPreset::LiquidGold),
+                },
+                PaletteItem {
+                    title: "Shader: Blacklight",
+                    subtitle: "UV blacklight with fluorescent cyan/violet pop",
+                    action: PaletteAction::SetShader(ShaderPreset::Blacklight),
+                },
+                PaletteItem {
                     title: "Arcade: Toggle Combo & WPM Meter",
                     subtitle: "Live typing speed & combo counter in HUD",
                     action: PaletteAction::ToggleArcadeMode,

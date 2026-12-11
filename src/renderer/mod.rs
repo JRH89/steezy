@@ -507,6 +507,8 @@ impl Renderer {
             (ShaderPreset::Aurora, include_str!("../shaders/post_aurora.wgsl")),
             (ShaderPreset::Thermal, include_str!("../shaders/post_thermal.wgsl")),
             (ShaderPreset::Fireworks, include_str!("../shaders/post_fireworks.wgsl")),
+            (ShaderPreset::LiquidGold, include_str!("../shaders/post_gold.wgsl")),
+            (ShaderPreset::Blacklight, include_str!("../shaders/post_blacklight.wgsl")),
             (ShaderPreset::Screensaver, include_str!("../shaders/post_screensaver.wgsl")),
         ] {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -772,7 +774,8 @@ impl Renderer {
         let metrics = Metrics::new(config.font_size, line_h);
         let pad = config.padding_px;
 
-        for pane in panes {
+        let multi_pane = panes.len() > 1;
+        for (pane_idx, pane) in panes.iter().enumerate() {
             // Pane border & subtle focus glow
             let border_col = if pane.focused {
                 theme.border_active
@@ -1142,6 +1145,38 @@ impl Renderer {
                         color: ccol.to_linear_array(),
                     });
                 }
+            }
+
+            if multi_pane {
+                let p_lbl = format!(" {} ", pane_idx + 1);
+                let pw = 24.0;
+                let px = pane.rect.x + pane.rect.w - pw - 8.0;
+                let py = pane.rect.y + 6.0;
+                overlay_quads.push(QuadInstance {
+                    rect: [px, py, pw, 18.0],
+                    color: if pane.focused {
+                        theme.accent.to_linear_array()
+                    } else {
+                        Rgba::from_u8(32, 28, 48, 210).to_linear_array()
+                    },
+                });
+                let mut pbuf = Buffer::new(&mut self.font_system, Metrics::new(11.0, 16.0));
+                pbuf.set_size(&mut self.font_system, Some(pw), Some(18.0));
+                pbuf.set_text(
+                    &mut self.font_system,
+                    &p_lbl,
+                    Attrs::new()
+                        .family(Family::Monospace)
+                        .weight(Weight::BOLD)
+                        .color(to_glyphon_color(if pane.focused {
+                            theme.background
+                        } else {
+                            theme.ansi[8]
+                        })),
+                    Shaping::Basic,
+                );
+                pbuf.shape_until_scroll(&mut self.font_system, false);
+                overlay_buffers.push((pbuf, px + 2.0, py + 1.0, pane.rect));
             }
         }
 

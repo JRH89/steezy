@@ -25,6 +25,8 @@ struct CliArgs {
     daemon_name: Option<String>,
     attach_name: Option<String>,
     list_sessions: bool,
+    list_shaders: bool,
+    show_version: bool,
 }
 
 fn parse_args() -> CliArgs {
@@ -34,6 +36,8 @@ fn parse_args() -> CliArgs {
     let mut daemon_name = None;
     let mut attach_name = None;
     let mut list_sessions = false;
+    let mut list_shaders = false;
+    let mut show_version = false;
     while let Some(arg) = args.next() {
         if let Some(dir) = arg.strip_prefix("--dir=") {
             working_dir = Some(PathBuf::from(dir));
@@ -43,6 +47,10 @@ fn parse_args() -> CliArgs {
             }
         } else if arg == "--sessions" {
             list_sessions = true;
+        } else if arg == "--list-shaders" {
+            list_shaders = true;
+        } else if arg == "--version" || arg == "-V" {
+            show_version = true;
         } else if let Some(name) = arg.strip_prefix("--daemon=") {
             daemon_name = Some(name.to_string());
         } else if arg == "--daemon" {
@@ -77,6 +85,8 @@ fn parse_args() -> CliArgs {
         daemon_name,
         attach_name,
         list_sessions,
+        list_shaders,
+        show_version,
     }
 }
 
@@ -109,6 +119,18 @@ fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let cli = parse_args();
     let config = Config::load();
+
+    if cli.show_version {
+        println!("steezy {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+
+    if cli.list_shaders {
+        for preset in config::ShaderPreset::ALL {
+            println!("{}", preset.label());
+        }
+        return;
+    }
 
     if cli.list_sessions {
         let sessions = session::list_sessions();

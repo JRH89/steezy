@@ -120,6 +120,14 @@ pub fn run_daemon(
         .env
         .entry("TERM_PROGRAM".to_string())
         .or_insert_with(|| "steezy".to_string());
+    tty_opts
+        .env
+        .entry("TERM_PROGRAM_VERSION".to_string())
+        .or_insert_with(|| env!("CARGO_PKG_VERSION").to_string());
+    tty_opts
+        .env
+        .entry("STEEZY".to_string())
+        .or_insert_with(|| "1".to_string());
     if let Some(d) = working_dir {
         tty_opts.working_directory = Some(d.to_path_buf());
     }

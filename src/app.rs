@@ -1388,6 +1388,8 @@ impl ApplicationHandler<AppEvent> for App {
                             | ShaderPreset::Aurora
                             | ShaderPreset::Thermal
                             | ShaderPreset::Fireworks
+                            | ShaderPreset::LiquidGold
+                            | ShaderPreset::Blacklight
                     );
 
                 if let Some((_, rect, snap)) = snapshots.iter().find(|(id, _, _)| *id == focused) {
