@@ -113,6 +113,7 @@ fn parse_args() -> CliArgs {
     }
 }
 
+#[cfg(unix)]
 fn ensure_session_daemon(name: &str, working_dir: Option<&std::path::Path>) {
     let sock = session::socket_path(name);
     if std::os::unix::net::UnixStream::connect(&sock).is_ok() {
@@ -137,6 +138,9 @@ fn ensure_session_daemon(name: &str, working_dir: Option<&std::path::Path>) {
         }
     }
 }
+
+#[cfg(not(unix))]
+fn ensure_session_daemon(_name: &str, _working_dir: Option<&std::path::Path>) {}
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();

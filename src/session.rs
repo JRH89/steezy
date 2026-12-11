@@ -1,3 +1,5 @@
+#[cfg(unix)]
+mod unix_impl {
 use crate::kitty_gfx::KittyGfxScanner;
 use crate::terminal::{AppEvent, EventProxy, Osc133Scanner, TermSize};
 use crate::pane::PaneId;
@@ -317,9 +319,7 @@ pub fn attach_session_stream(
                             let _ = proxy.send_event(AppEvent::KittyGfx(id, ev));
                         }
                         let mut t = term_rx.lock();
-                        for &b in &data {
-                            processor.advance(&mut *t, b);
-                        }
+                        processor.advance(&mut *t, &data);
                         let _ = proxy.send_event(AppEvent::Wakeup(id));
                     }
                     Ok((TAG_EXITED, _)) | Err(_) => {
@@ -347,3 +347,52 @@ mod tests {
         assert_eq!(payload, b"hello steezy");
     }
 }
+}
+
+#[cfg(unix)]
+pub use unix_impl::*;
+
+#[cfg(not(unix))]
+mod windows_stub {
+    use crate::pane::PaneId;
+    use crate::terminal::{AppEvent, EventProxy, PtyMsg, TermSize};
+    use alacritty_terminal::sync::FairMutex;
+    use alacritty_terminal::term::Term;
+    use polling::Poller;
+    use std::path::PathBuf;
+    use std::sync::mpsc::Sender;
+    use std::sync::Arc;
+    use winit::event_loop::EventLoopProxy;
+
+    pub fn socket_path(_name: &str) -> PathBuf {
+        PathBuf::new()
+    }
+    pub fn list_sessions() -> Vec<String> {
+        Vec::new()
+    }
+    pub fn run_daemon(
+        _name: &str,
+        _shell: Option<&str>,
+        _working_dir: Option<&std::path::Path>,
+    ) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "session daemon requires Unix sockets",
+        ))
+    }
+    pub fn attach_session_stream(
+        _name: &str,
+        _id: PaneId,
+        _size: TermSize,
+        _scrollback_lines: usize,
+        _proxy: EventLoopProxy<AppEvent>,
+    ) -> std::io::Result<(Arc<FairMutex<Term<EventProxy>>>, Sender<PtyMsg>, Arc<Poller>)> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "session attach requires Unix sockets",
+        ))
+    }
+}
+
+#[cfg(not(unix))]
+pub use windows_stub::*;

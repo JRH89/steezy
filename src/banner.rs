@@ -37,9 +37,7 @@ pub fn render_banner_into_term<T: EventListener>(
 ) {
     let bytes = build_banner_bytes(shader_name, theme_name);
     let mut processor: Processor = Processor::new();
-    for byte in bytes {
-        processor.advance(term, byte);
-    }
+    processor.advance(term, &bytes);
 }
 
 #[cfg(test)]

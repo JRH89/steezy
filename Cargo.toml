@@ -6,7 +6,7 @@ description = "A native GPU-accelerated terminal emulator with reactive WGSL sha
 license = "MIT"
 
 [dependencies]
-alacritty_terminal = "0.24"
+alacritty_terminal = "0.25"
 arboard = "3"
 base64 = "0.22"
 bytemuck = { version = "1", features = ["derive"] }

@@ -251,9 +251,7 @@ impl TerminalPane {
                                         .send_event(AppEvent::KittyGfx(id, gfx_ev));
                                 }
                                 let mut t = term_thread.lock();
-                                for &b in &buf[..n] {
-                                    processor.advance(&mut *t, b);
-                                }
+                                processor.advance(&mut *t, &buf[..n]);
                             }
                             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
