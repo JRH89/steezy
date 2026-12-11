@@ -21,8 +21,14 @@ struct Uniforms {
 };
 ```
 
-## Built-in Presets
+## Built-in Presets (9 + Custom)
 1. `clean` — Crisp passthrough with subtle cursor glow
 2. `crt` — Subtle curvature, scanlines, chromatic aberration, phosphor vignette
 3. `neon_bloom` — Soft glow around bright/colored terminal glyphs + reactive cursor aura
 4. `cyber_pulse` — Subtle vignette that pulses on keypress and flashes a soft edge tint on command failure/success
+5. `acid_trip` — Liquid UV waves, cursor shockwave ripples, rotating prism dispersion & iridescent plasma halo
+6. `hyperspace` — Star Wars light-speed starfield streaks that surge on keystrokes
+7. `matrix_rain` — Falling emerald digital rain columns behind your code
+8. `synthwave_grid` — 3D scrolling perspective neon laser grid & horizon glow
+9. `vortex` — Gravitational spiral & spinning accretion ring around the cursor
+10. `custom` — Hot-loaded from `~/.config/steezy/shaders/custom.wgsl`

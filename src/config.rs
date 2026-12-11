@@ -11,17 +11,25 @@ pub enum ShaderPreset {
     NeonBloom,
     CyberPulse,
     AcidTrip,
+    Hyperspace,
+    MatrixRain,
+    SynthwaveGrid,
+    Vortex,
     Custom,
 }
 
 #[allow(dead_code)]
 impl ShaderPreset {
-    pub const ALL: [ShaderPreset; 5] = [
+    pub const ALL: [ShaderPreset; 9] = [
         ShaderPreset::Clean,
         ShaderPreset::Crt,
         ShaderPreset::NeonBloom,
         ShaderPreset::CyberPulse,
         ShaderPreset::AcidTrip,
+        ShaderPreset::Hyperspace,
+        ShaderPreset::MatrixRain,
+        ShaderPreset::SynthwaveGrid,
+        ShaderPreset::Vortex,
     ];
 
     pub fn label(self) -> &'static str {
@@ -31,6 +39,10 @@ impl ShaderPreset {
             ShaderPreset::NeonBloom => "Neon Bloom",
             ShaderPreset::CyberPulse => "Cyber Pulse",
             ShaderPreset::AcidTrip => "Acid Trip",
+            ShaderPreset::Hyperspace => "Hyperspace",
+            ShaderPreset::MatrixRain => "Matrix Rain",
+            ShaderPreset::SynthwaveGrid => "Synthwave Grid",
+            ShaderPreset::Vortex => "Vortex",
             ShaderPreset::Custom => "Custom WGSL",
         }
     }
@@ -41,7 +53,11 @@ impl ShaderPreset {
             ShaderPreset::Crt => ShaderPreset::NeonBloom,
             ShaderPreset::NeonBloom => ShaderPreset::CyberPulse,
             ShaderPreset::CyberPulse => ShaderPreset::AcidTrip,
-            ShaderPreset::AcidTrip => ShaderPreset::Clean,
+            ShaderPreset::AcidTrip => ShaderPreset::Hyperspace,
+            ShaderPreset::Hyperspace => ShaderPreset::MatrixRain,
+            ShaderPreset::MatrixRain => ShaderPreset::SynthwaveGrid,
+            ShaderPreset::SynthwaveGrid => ShaderPreset::Vortex,
+            ShaderPreset::Vortex => ShaderPreset::Clean,
             ShaderPreset::Custom => ShaderPreset::Clean,
         }
     }
@@ -354,12 +370,21 @@ mod tests {
 
     #[test]
     fn shader_preset_cycles_cleanly() {
-        let s = ShaderPreset::Clean;
-        assert_eq!(s.next(), ShaderPreset::Crt);
-        assert_eq!(s.next().next(), ShaderPreset::NeonBloom);
-        assert_eq!(s.next().next().next(), ShaderPreset::CyberPulse);
-        assert_eq!(s.next().next().next().next(), ShaderPreset::AcidTrip);
-        assert_eq!(s.next().next().next().next().next(), ShaderPreset::Clean);
+        let mut s = ShaderPreset::Clean;
+        for expected in [
+            ShaderPreset::Crt,
+            ShaderPreset::NeonBloom,
+            ShaderPreset::CyberPulse,
+            ShaderPreset::AcidTrip,
+            ShaderPreset::Hyperspace,
+            ShaderPreset::MatrixRain,
+            ShaderPreset::SynthwaveGrid,
+            ShaderPreset::Vortex,
+            ShaderPreset::Clean,
+        ] {
+            s = s.next();
+            assert_eq!(s, expected);
+        }
     }
 
     #[test]

@@ -499,6 +499,10 @@ impl Renderer {
             (ShaderPreset::NeonBloom, include_str!("../shaders/post_bloom.wgsl")),
             (ShaderPreset::CyberPulse, include_str!("../shaders/post_cyber.wgsl")),
             (ShaderPreset::AcidTrip, include_str!("../shaders/post_acid.wgsl")),
+            (ShaderPreset::Hyperspace, include_str!("../shaders/post_hyperspace.wgsl")),
+            (ShaderPreset::MatrixRain, include_str!("../shaders/post_matrix.wgsl")),
+            (ShaderPreset::SynthwaveGrid, include_str!("../shaders/post_synthwave.wgsl")),
+            (ShaderPreset::Vortex, include_str!("../shaders/post_vortex.wgsl")),
         ] {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(preset.label()),

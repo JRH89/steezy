@@ -162,6 +162,26 @@ impl CommandPalette {
                     action: PaletteAction::SetShader(ShaderPreset::AcidTrip),
                 },
                 PaletteItem {
+                    title: "Shader: Hyperspace",
+                    subtitle: "Light-speed starfield streaks that surge when you type",
+                    action: PaletteAction::SetShader(ShaderPreset::Hyperspace),
+                },
+                PaletteItem {
+                    title: "Shader: Matrix Rain",
+                    subtitle: "Falling emerald digital rain behind your code",
+                    action: PaletteAction::SetShader(ShaderPreset::MatrixRain),
+                },
+                PaletteItem {
+                    title: "Shader: Synthwave Grid",
+                    subtitle: "3D scrolling neon laser horizon & grid",
+                    action: PaletteAction::SetShader(ShaderPreset::SynthwaveGrid),
+                },
+                PaletteItem {
+                    title: "Shader: Vortex",
+                    subtitle: "Gravitational spiral & accretion ring around cursor",
+                    action: PaletteAction::SetShader(ShaderPreset::Vortex),
+                },
+                PaletteItem {
                     title: "Theme: Steezy Vice",
                     subtitle: "90s chrome cyan, subtle rose & obsidian",
                     action: PaletteAction::SetTheme("Steezy Vice"),

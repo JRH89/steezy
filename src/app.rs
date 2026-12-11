@@ -1144,7 +1144,14 @@ impl ApplicationHandler<AppEvent> for App {
                 let mut animating = self.keystroke_pulse > 0.005
                     || self.error_pulse > 0.005
                     || self.success_pulse > 0.005
-                    || self.config.shader == ShaderPreset::AcidTrip;
+                    || matches!(
+                        self.config.shader,
+                        ShaderPreset::AcidTrip
+                            | ShaderPreset::Hyperspace
+                            | ShaderPreset::MatrixRain
+                            | ShaderPreset::SynthwaveGrid
+                            | ShaderPreset::Vortex
+                    );
 
                 if let Some((_, rect, snap)) = snapshots.iter().find(|(id, _, _)| *id == focused) {
                     if let Some((c_col, c_row, _)) = snap.cursor {
