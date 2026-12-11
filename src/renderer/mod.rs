@@ -9,7 +9,7 @@ use crate::palette::CommandPalette;
 use crate::pane::{PaneId, Rect};
 use crate::search::SearchOverlay;
 use crate::smart_install::SmartInstallOverlay;
-use crate::terminal::PaneSnapshot;
+use crate::terminal::{PaneSnapshot, ProgressState};
 
 pub const TAB_BAR_H: f32 = 30.0;
 pub const HIVEMIND_SIDEBAR_W: f32 = 250.0;
@@ -23,6 +23,7 @@ pub struct TabBarItem<'a> {
     pub title: &'a str,
     pub active: bool,
     pub status: BlockStatus,
+    pub has_activity: bool,
 }
 
 pub struct OverviewCard<'a> {
@@ -142,6 +143,8 @@ pub struct PaneRenderInput<'a> {
     pub snapshot: &'a PaneSnapshot,
     pub block_status: BlockStatus,
     pub kitty_images: &'a KittyImageStore,
+    pub progress: ProgressState,
+    pub badge: Option<&'a str>,
     pub _title: &'a str,
 }
 
@@ -1088,6 +1091,55 @@ impl Renderer {
                 });
             }
 
+            // OSC 9;4 pane progress bar along bottom edge
+            if pane.progress != ProgressState::None {
+                let bar_w = (pane.rect.w - 4.0).max(0.0);
+                let (frac, col, x_off) = match pane.progress {
+                    ProgressState::Normal(p) => (p as f32 / 100.0, theme.accent, 0.0),
+                    ProgressState::Error(p) => (p.max(15) as f32 / 100.0, theme.block_error, 0.0),
+                    ProgressState::Paused(p) => (p.max(15) as f32 / 100.0, theme.block_running, 0.0),
+                    ProgressState::Indeterminate => {
+                        let phase = (uniforms.time * 0.9).fract();
+                        (0.28, theme.accent, phase * bar_w * 0.72)
+                    }
+                    ProgressState::None => (0.0, theme.accent, 0.0),
+                };
+                overlay_quads.push(QuadInstance {
+                    rect: [
+                        pane.rect.x + 2.0 + x_off,
+                        pane.rect.y + pane.rect.h - 4.0,
+                        (bar_w * frac).max(6.0).min(bar_w - x_off),
+                        3.0,
+                    ],
+                    color: col.to_linear_array(),
+                });
+            }
+
+            // iTerm2 OSC 1337 faint corner badge
+            if let Some(badge) = pane.badge {
+                if !badge.trim().is_empty() {
+                    let mut bbuf = Buffer::new(&mut self.font_system, Metrics::new(15.0, 20.0));
+                    let bw = (pane.rect.w * 0.45).max(80.0);
+                    bbuf.set_size(&mut self.font_system, Some(bw), Some(48.0));
+                    bbuf.set_text(
+                        &mut self.font_system,
+                        badge,
+                        Attrs::new()
+                            .family(Family::Monospace)
+                            .weight(Weight::BOLD)
+                            .color(to_glyphon_color(Rgba::from_u8(210, 220, 245, 75))),
+                        Shaping::Basic,
+                    );
+                    bbuf.shape_until_scroll(&mut self.font_system, false);
+                    overlay_buffers.push((
+                        bbuf,
+                        pane.rect.x + pane.rect.w - bw - 12.0,
+                        pane.rect.y + pane.rect.h - 30.0,
+                        pane.rect,
+                    ));
+                }
+            }
+
             let origin_x = pane.rect.x + pad + shake_offset[0];
             let origin_y = pane.rect.y + pad + shake_offset[1];
             active_pane_ids.push(pane._id);
@@ -1534,6 +1586,12 @@ impl Renderer {
                 rect: [tab_x + 7.0, 11.5, 6.0, 6.0],
                 color: dot_col.to_linear_array(),
             });
+            if !tab.active && tab.has_activity {
+                overlay_quads.push(QuadInstance {
+                    rect: [tab_x + tw - 11.0, 11.5, 6.0, 6.0],
+                    color: theme.block_running.to_linear_array(),
+                });
+            }
 
             let mut tbuf = Buffer::new(&mut self.font_system, Metrics::new(12.0, 18.0));
             tbuf.set_size(&mut self.font_system, Some(tw - 18.0), Some(20.0));

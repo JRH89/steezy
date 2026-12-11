@@ -11,6 +11,8 @@ pub enum PaletteAction {
     StopVideo,
     TogglePaneZoom,
     ToggleBroadcast,
+    EqualizePanes,
+    SwapNextPane,
     LayoutDev3,
     LayoutQuad2x2,
     SpawnAgentWorktree(&'static str),
@@ -117,6 +119,16 @@ impl CommandPalette {
                     title: "Multiplexer: Toggle Broadcast Input to All Panes",
                     subtitle: "Ctrl+Shift+M",
                     action: PaletteAction::ToggleBroadcast,
+                },
+                PaletteItem {
+                    title: "Multiplexer: Equalize Panes (Reset Split Ratios)",
+                    subtitle: "Ctrl+Shift+=",
+                    action: PaletteAction::EqualizePanes,
+                },
+                PaletteItem {
+                    title: "Multiplexer: Swap Focused Pane with Next",
+                    subtitle: "Reorder splits in current tab",
+                    action: PaletteAction::SwapNextPane,
                 },
                 PaletteItem {
                     title: "Layout: 3-Pane Dev (Main + 2 Side)",

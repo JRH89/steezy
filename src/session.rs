@@ -320,6 +320,9 @@ pub fn attach_session_stream(
                                 crate::terminal::OscScanEvent::Osc999(act) => {
                                     let _ = proxy.send_event(AppEvent::Osc999(id, act));
                                 }
+                                crate::terminal::OscScanEvent::OscExtra(extra) => {
+                                    let _ = proxy.send_event(AppEvent::OscExtra(id, extra));
+                                }
                             }
                         }
                         for ev in gfx_scanner.feed(&data) {

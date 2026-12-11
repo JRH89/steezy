@@ -18,7 +18,7 @@ use crate::search::SearchOverlay;
 use crate::smart_install::{
     build_auto_install_hook_snippet, build_smart_install_command, SmartInstallOverlay,
 };
-use crate::terminal::{AppEvent, PaneSnapshot, TerminalPane};
+use crate::terminal::{AppEvent, OscExtraEvent, PaneSnapshot, ProgressState, TerminalPane};
 use alacritty_terminal::term::TermMode;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -583,6 +583,7 @@ impl App {
     fn next_tab(&mut self) {
         if self.tabs.len() > 1 {
             self.active_tab = (self.active_tab + 1) % self.tabs.len();
+            self.tabs[self.active_tab].has_activity = false;
             self.relayout_active_tab();
         }
     }
@@ -590,7 +591,30 @@ impl App {
     fn select_tab(&mut self, idx: usize) {
         if idx < self.tabs.len() {
             self.active_tab = idx;
+            self.tabs[self.active_tab].has_activity = false;
             self.relayout_active_tab();
+        }
+    }
+
+    fn equalize_panes(&mut self) {
+        self.tabs[self.active_tab].split_tree.equalize();
+        self.relayout_active_tab();
+        self.show_toast("Panes equalized");
+    }
+
+    fn swap_next_pane(&mut self) {
+        let tab = &mut self.tabs[self.active_tab];
+        let mut ids = Vec::new();
+        tab.split_tree.pane_ids(&mut ids);
+        if ids.len() < 2 {
+            return;
+        }
+        let cur = tab.focused_pane;
+        if let Some(pos) = ids.iter().position(|&id| id == cur) {
+            let next = ids[(pos + 1) % ids.len()];
+            tab.split_tree.swap_panes(cur, next);
+            self.relayout_active_tab();
+            self.show_toast("Swapped pane");
         }
     }
 
@@ -703,6 +727,12 @@ impl App {
             }
             PaletteAction::ToggleBroadcast => {
                 self.toggle_broadcast();
+            }
+            PaletteAction::EqualizePanes => {
+                self.equalize_panes();
+            }
+            PaletteAction::SwapNextPane => {
+                self.swap_next_pane();
             }
             PaletteAction::LayoutDev3 => {
                 self.apply_layout_dev3();
@@ -1077,6 +1107,10 @@ impl App {
                         self.toggle_browser();
                         return;
                     }
+                    KeyCode::Equal => {
+                        self.equalize_panes();
+                        return;
+                    }
                     KeyCode::KeyZ => {
                         self.toggle_pane_zoom();
                         return;
@@ -1272,7 +1306,18 @@ impl ApplicationHandler<AppEvent> for App {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
-            AppEvent::Wakeup(_id) => self.request_redraw(),
+            AppEvent::Wakeup(id) => {
+                for (idx, tab) in self.tabs.iter_mut().enumerate() {
+                    if idx != self.active_tab {
+                        let mut ids = Vec::new();
+                        tab.split_tree.pane_ids(&mut ids);
+                        if ids.contains(&id) {
+                            tab.has_activity = true;
+                        }
+                    }
+                }
+                self.request_redraw();
+            }
             AppEvent::Title(id, title) => {
                 if let Some(pane) = self.panes.get_mut(&id) {
                     pane.title = title.clone();
@@ -1360,6 +1405,61 @@ impl ApplicationHandler<AppEvent> for App {
             AppEvent::BrowserLoaded(url, lines, links) => {
                 self.browser.apply_loaded(url, lines, links);
                 self.request_redraw();
+            }
+            AppEvent::OscExtra(id, extra) => {
+                match extra {
+                    OscExtraEvent::Cwd(path) => {
+                        if let Some(pane) = self.panes.get_mut(&id) {
+                            pane.cwd = Some(path);
+                        }
+                    }
+                    OscExtraEvent::Progress(st) => {
+                        if let Some(pane) = self.panes.get_mut(&id) {
+                            pane.progress = st;
+                            pane.progress_at = if st == ProgressState::None {
+                                None
+                            } else {
+                                Some(Instant::now())
+                            };
+                        }
+                        self.request_redraw();
+                    }
+                    OscExtraEvent::Notify(title, body) => {
+                        let msg = if body.is_empty() {
+                            title
+                        } else {
+                            format!("{title}: {body}")
+                        };
+                        self.show_toast(msg);
+                    }
+                    OscExtraEvent::UserVar(name, val) => {
+                        if let Some(pane) = self.panes.get_mut(&id) {
+                            pane.user_vars.insert(name, val);
+                        }
+                        self.request_redraw();
+                    }
+                    OscExtraEvent::Badge(badge) => {
+                        if let Some(pane) = self.panes.get_mut(&id) {
+                            pane.badge_format = badge;
+                        }
+                        self.request_redraw();
+                    }
+                    OscExtraEvent::ClearScrollback => {
+                        if let Some(pane) = self.panes.get(&id) {
+                            pane.term.lock().grid_mut().clear_history();
+                        }
+                        self.request_redraw();
+                    }
+                    OscExtraEvent::RequestAttention(kind) => {
+                        if kind.eq_ignore_ascii_case("fireworks") {
+                            self.fx_kind = 3.0;
+                            self.fx_pulse = 1.0;
+                        } else if !kind.eq_ignore_ascii_case("no") {
+                            self.show_toast("Attention requested");
+                        }
+                        self.request_redraw();
+                    }
+                }
             }
             AppEvent::Exit(id) => {
                 self.close_pane(id, event_loop);
@@ -1693,6 +1793,14 @@ impl ApplicationHandler<AppEvent> for App {
                     }
                 }
             }
+            WindowEvent::DroppedFile(path) => {
+                let quoted = shell_quote_path(&path);
+                let id = self.focused_pane();
+                if let Some(pane) = self.panes.get(&id) {
+                    pane.send_bytes(format!("{quoted} ").into_bytes());
+                    self.request_redraw();
+                }
+            }
             WindowEvent::RedrawRequested => {
                 let now = Instant::now();
                 let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.05);
@@ -1721,6 +1829,16 @@ impl ApplicationHandler<AppEvent> for App {
                 self.error_pulse = (self.error_pulse - dt * 1.8).max(0.0);
                 self.success_pulse = (self.success_pulse - dt * 2.2).max(0.0);
                 self.fx_pulse = (self.fx_pulse - dt * 0.9).max(0.0);
+
+                // Clear OSC 9;4 progress bars after 15s without updates
+                for pane in self.panes.values_mut() {
+                    if let Some(since) = pane.progress_at {
+                        if now.duration_since(since).as_secs_f32() >= 15.0 {
+                            pane.progress = ProgressState::None;
+                            pane.progress_at = None;
+                        }
+                    }
+                }
 
                 let area = self.content_area();
                 let focused = self.focused_pane();
@@ -1828,7 +1946,16 @@ impl ApplicationHandler<AppEvent> for App {
                             title: &t.title,
                             active: idx == self.active_tab,
                             status,
+                            has_activity: t.has_activity,
                         }
+                    })
+                    .collect();
+
+                let badge_strings: HashMap<PaneId, String> = snapshots
+                    .iter()
+                    .filter_map(|(id, _, _)| {
+                        let pane = self.panes.get(id)?;
+                        resolve_badge_text(pane).map(|s| (*id, s))
                     })
                     .collect();
 
@@ -1836,6 +1963,9 @@ impl ApplicationHandler<AppEvent> for App {
                     .iter()
                     .map(|(id, rect, snap)| {
                         let pane = &self.panes[id];
+                        if pane.progress == ProgressState::Indeterminate {
+                            animating = true;
+                        }
                         PaneRenderInput {
                             _id: *id,
                             rect: *rect,
@@ -1843,6 +1973,8 @@ impl ApplicationHandler<AppEvent> for App {
                             snapshot: snap,
                             block_status: pane.active_block_status(),
                             kitty_images: &pane.kitty_images,
+                            progress: pane.progress,
+                            badge: badge_strings.get(id).map(|s| s.as_str()),
                             _title: &pane.title,
                         }
                     })
@@ -2192,6 +2324,59 @@ fn match_magic_keyword(raw: &str) -> Option<MagicEffect> {
     }
 }
 
+pub fn shell_quote_path(path: &std::path::Path) -> String {
+    let s = path.to_string_lossy();
+    if s.bytes()
+        .all(|b| matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'/' | b'.' | b'_' | b'-'))
+    {
+        s.into_owned()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+pub fn expand_badge_template(
+    tmpl: &str,
+    title: &str,
+    cwd: Option<&str>,
+    user_vars: &HashMap<String, String>,
+) -> String {
+    let mut out = String::with_capacity(tmpl.len());
+    let mut rest = tmpl.replace("\\n", "\n");
+    while let Some(start) = rest.find("\\(") {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + 2..];
+        if let Some(end) = after_open.find(')') {
+            let key = &after_open[..end];
+            let val = match key {
+                "session.title" => title,
+                "session.path" => cwd.unwrap_or(""),
+                _ => key
+                    .strip_prefix("user.")
+                    .and_then(|u| user_vars.get(u).map(|s| s.as_str()))
+                    .unwrap_or(""),
+            };
+            out.push_str(val);
+            rest = after_open[end + 1..].to_string();
+        } else {
+            out.push_str("\\(");
+            rest = after_open.to_string();
+        }
+    }
+    out.push_str(&rest);
+    out
+}
+
+fn resolve_badge_text(pane: &TerminalPane) -> Option<String> {
+    let tmpl = pane.badge_format.as_deref()?;
+    let expanded = expand_badge_template(tmpl, &pane.title, pane.cwd.as_deref(), &pane.user_vars);
+    if expanded.trim().is_empty() {
+        None
+    } else {
+        Some(expanded)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2205,5 +2390,30 @@ mod tests {
             Some(MagicEffect::Shader(ShaderPreset::Hyperspace, _))
         ));
         assert_eq!(match_magic_keyword("git status"), None);
+    }
+
+    #[test]
+    fn shell_quote_path_handles_spaces_and_quotes() {
+        assert_eq!(
+            shell_quote_path(std::path::Path::new("/tmp/foo.rs")),
+            "/tmp/foo.rs"
+        );
+        assert_eq!(
+            shell_quote_path(std::path::Path::new("/tmp/my file's.txt")),
+            "'/tmp/my file'\\''s.txt'"
+        );
+    }
+
+    #[test]
+    fn badge_template_expands_user_vars_and_session_fields() {
+        let mut vars = HashMap::new();
+        vars.insert("cluster".into(), "prod".into());
+        let out = expand_badge_template(
+            "\\(user.cluster) @ \\(session.path)\\n\\(user.missing)",
+            "zsh",
+            Some("/home/jrh89"),
+            &vars,
+        );
+        assert_eq!(out, "prod @ /home/jrh89\n");
     }
 }

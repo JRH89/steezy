@@ -11,6 +11,7 @@ pub struct Tab {
     pub split_tree: SplitNode,
     pub focused_pane: PaneId,
     pub zoomed_pane: Option<PaneId>,
+    pub has_activity: bool,
 }
 
 impl Tab {
@@ -21,6 +22,7 @@ impl Tab {
             split_tree: SplitNode::Leaf(root_pane),
             focused_pane: root_pane,
             zoomed_pane: None,
+            has_activity: false,
         }
     }
 
@@ -341,6 +343,39 @@ impl SplitNode {
         }
     }
 
+    pub fn equalize(&mut self) {
+        if let SplitNode::Split {
+            ratio,
+            first,
+            second,
+            ..
+        } = self
+        {
+            *ratio = 0.5;
+            first.equalize();
+            second.equalize();
+        }
+    }
+
+    pub fn swap_panes(&mut self, a: PaneId, b: PaneId) {
+        if a == b {
+            return;
+        }
+        match self {
+            SplitNode::Leaf(id) => {
+                if *id == a {
+                    *id = b;
+                } else if *id == b {
+                    *id = a;
+                }
+            }
+            SplitNode::Split { first, second, .. } => {
+                first.swap_panes(a, b);
+                second.swap_panes(a, b);
+            }
+        }
+    }
+
     pub fn set_ratio_at_path(&mut self, path: &[bool], new_ratio: f32) {
         if let SplitNode::Split {
             ratio,
@@ -431,5 +466,29 @@ mod tests {
         );
         assert_eq!(find_neighbor_pane(&layouts, PaneId(1), FocusDir::Right), Some(PaneId(2)));
         assert_eq!(find_neighbor_pane(&layouts, PaneId(2), FocusDir::Left), Some(PaneId(1)));
+    }
+
+    #[test]
+    fn equalize_resets_ratios_and_swap_exchanges_leaves() {
+        let mut root = SplitNode::Leaf(PaneId(1));
+        root.split_pane(PaneId(1), PaneId(2), SplitDir::Horizontal);
+        root.set_ratio_at_path(&[], 0.8);
+        root.equalize();
+        let mut layouts = Vec::new();
+        root.collect_layouts(
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 1004.0,
+                h: 600.0,
+            },
+            4.0,
+            &mut layouts,
+        );
+        assert!((layouts[0].1.w - 500.0).abs() < 2.0);
+        root.swap_panes(PaneId(1), PaneId(2));
+        let mut ids = Vec::new();
+        root.pane_ids(&mut ids);
+        assert_eq!(ids, vec![PaneId(2), PaneId(1)]);
     }
 }

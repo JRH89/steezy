@@ -22,6 +22,27 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 use winit::event_loop::EventLoopProxy;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProgressState {
+    #[default]
+    None,
+    Normal(u8),
+    Error(u8),
+    Indeterminate,
+    Paused(u8),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OscExtraEvent {
+    Cwd(String),
+    Progress(ProgressState),
+    Notify(String, String),
+    UserVar(String, String),
+    Badge(Option<String>),
+    ClearScrollback,
+    RequestAttention(String),
+}
+
 #[derive(Debug, Clone)]
 pub enum AppEvent {
     Wakeup(PaneId),
@@ -29,6 +50,7 @@ pub enum AppEvent {
     ClipboardStore(String),
     Osc133(PaneId, char, Option<String>),
     Osc999(PaneId, Osc999Action),
+    OscExtra(PaneId, OscExtraEvent),
     VideoFrame(PaneId, DecodedImage),
     BrowserLoaded(String, Vec<BrowserLine>, Vec<BrowserLink>),
     KittyGfx(PaneId, KittyEvent),
@@ -121,6 +143,11 @@ pub struct TerminalPane {
     pub blocks: BlockTracker,
     pub kitty_images: KittyImageStore,
     pub title: String,
+    pub cwd: Option<String>,
+    pub progress: ProgressState,
+    pub progress_at: Option<std::time::Instant>,
+    pub badge_format: Option<String>,
+    pub user_vars: std::collections::HashMap<String, String>,
     pub size: TermSize,
     pub last_exit_code: Option<i32>,
 }
@@ -257,6 +284,10 @@ impl TerminalPane {
                                             let _ = proxy_thread
                                                 .send_event(AppEvent::Osc999(id, act));
                                         }
+                                        OscScanEvent::OscExtra(extra) => {
+                                            let _ = proxy_thread
+                                                .send_event(AppEvent::OscExtra(id, extra));
+                                        }
                                     }
                                 }
                                 for gfx_ev in gfx_scanner.feed(&buf[..n]) {
@@ -299,6 +330,11 @@ impl TerminalPane {
             blocks: BlockTracker::new(),
             kitty_images: KittyImageStore::default(),
             title: "steezy".into(),
+            cwd: None,
+            progress: ProgressState::None,
+            progress_at: None,
+            badge_format: None,
+            user_vars: std::collections::HashMap::new(),
             size,
             last_exit_code: None,
         })
@@ -330,6 +366,11 @@ impl TerminalPane {
             blocks: BlockTracker::new(),
             kitty_images: KittyImageStore::default(),
             title: format!("session:{session_name}"),
+            cwd: None,
+            progress: ProgressState::None,
+            progress_at: None,
+            badge_format: None,
+            user_vars: std::collections::HashMap::new(),
             size,
             last_exit_code: None,
         })
@@ -693,11 +734,12 @@ fn extract_url_at(line: &str, col: usize) -> Option<String> {
     }
 }
 
-/// Streaming scanner for OSC 133 (`ESC ] 133 ; ...`) and OSC 999 (`ESC ] 999 ; ...`).
+/// Streaming scanner for OSC 133, OSC 999, OSC 7, OSC 9/9;4, OSC 777, and OSC 1337.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OscScanEvent {
     Osc133(char, Option<String>),
     Osc999(Osc999Action),
+    OscExtra(OscExtraEvent),
 }
 
 #[derive(Default)]
@@ -774,11 +816,123 @@ fn parse_osc_payload(buf: &[u8]) -> Option<OscScanEvent> {
         return Some(OscScanEvent::Osc999(act));
     }
     let s = std::str::from_utf8(buf).ok()?;
-    let rest = s.strip_prefix("133;")?;
-    let mut chars = rest.chars();
-    let marker = chars.next()?;
-    let after = chars.as_str().strip_prefix(';').map(|x| x.to_string());
-    Some(OscScanEvent::Osc133(marker, after))
+    if let Some(rest) = s.strip_prefix("133;") {
+        let mut chars = rest.chars();
+        let marker = chars.next()?;
+        let after = chars.as_str().strip_prefix(';').map(|x| x.to_string());
+        return Some(OscScanEvent::Osc133(marker, after));
+    }
+    if let Some(raw_url) = s.strip_prefix("7;") {
+        let path = decode_osc7_path(raw_url);
+        if !path.is_empty() {
+            return Some(OscScanEvent::OscExtra(OscExtraEvent::Cwd(path)));
+        }
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix("9;") {
+        if let Some(prog) = rest.strip_prefix("4;") {
+            let mut parts = prog.splitn(2, ';');
+            let state_num = parts.next()?.trim().parse::<u8>().ok()?;
+            let pct = parts
+                .next()
+                .and_then(|p| p.trim().parse::<u8>().ok())
+                .unwrap_or(0)
+                .min(100);
+            let st = match state_num {
+                0 => ProgressState::None,
+                1 => ProgressState::Normal(pct),
+                2 => ProgressState::Error(pct),
+                3 => ProgressState::Indeterminate,
+                4 => ProgressState::Paused(pct),
+                _ => return None,
+            };
+            return Some(OscScanEvent::OscExtra(OscExtraEvent::Progress(st)));
+        }
+        if !rest.trim().is_empty() {
+            return Some(OscScanEvent::OscExtra(OscExtraEvent::Notify(
+                "Terminal".into(),
+                rest.trim().to_string(),
+            )));
+        }
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix("777;notify;") {
+        let mut parts = rest.splitn(2, ';');
+        let title = parts.next().unwrap_or("Notification").trim();
+        let body = parts.next().unwrap_or("").trim();
+        return Some(OscScanEvent::OscExtra(OscExtraEvent::Notify(
+            title.to_string(),
+            body.to_string(),
+        )));
+    }
+    if let Some(rest) = s.strip_prefix("1337;") {
+        if rest == "ClearScrollback" {
+            return Some(OscScanEvent::OscExtra(OscExtraEvent::ClearScrollback));
+        }
+        if let Some(dir) = rest.strip_prefix("CurrentDir=") {
+            return Some(OscScanEvent::OscExtra(OscExtraEvent::Cwd(dir.to_string())));
+        }
+        if let Some(kind) = rest.strip_prefix("RequestAttention=") {
+            return Some(OscScanEvent::OscExtra(OscExtraEvent::RequestAttention(
+                kind.trim().to_string(),
+            )));
+        }
+        if let Some(b64) = rest.strip_prefix("SetBadgeFormat=") {
+            use base64::Engine as _;
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(b64.trim())
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok());
+            let badge = decoded.filter(|t| !t.trim().is_empty());
+            return Some(OscScanEvent::OscExtra(OscExtraEvent::Badge(badge)));
+        }
+        if let Some(uv) = rest.strip_prefix("SetUserVar=") {
+            if let Some((name, b64)) = uv.split_once('=') {
+                use base64::Engine as _;
+                let val = base64::engine::general_purpose::STANDARD
+                    .decode(b64.trim())
+                    .ok()
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
+                    .unwrap_or_default();
+                return Some(OscScanEvent::OscExtra(OscExtraEvent::UserVar(
+                    name.to_string(),
+                    val,
+                )));
+            }
+        }
+    }
+    None
+}
+
+fn decode_osc7_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let without_scheme = if let Some(after_file) = trimmed.strip_prefix("file://") {
+        // file://host/path -> /path
+        if let Some(slash) = after_file.find('/') {
+            &after_file[slash..]
+        } else {
+            after_file
+        }
+    } else {
+        trimmed
+    };
+    let mut out = String::with_capacity(without_scheme.len());
+    let bytes = without_scheme.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val as char);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
 }
 
 #[cfg(test)]
@@ -804,6 +958,31 @@ mod tests {
             vec![
                 OscScanEvent::Osc133('A', None),
                 OscScanEvent::Osc133('D', Some("127".to_string()))
+            ]
+        );
+    }
+
+    #[test]
+    fn osc_scanner_parses_progress_cwd_notify_and_iterm2_vars() {
+        let mut s = Osc133Scanner::default();
+        let events = s.feed(
+            b"\x1b]7;file://host/home/jrh89/my%20dir\x07\
+              \x1b]9;4;1;42\x07\
+              \x1b]777;notify;Build;Finished!\x07\
+              \x1b]1337;SetUserVar=branch=bWFpbg==\x07\
+              \x1b]1337;SetBadgeFormat=cHJvZA==\x07",
+        );
+        assert_eq!(
+            events,
+            vec![
+                OscScanEvent::OscExtra(OscExtraEvent::Cwd("/home/jrh89/my dir".into())),
+                OscScanEvent::OscExtra(OscExtraEvent::Progress(ProgressState::Normal(42))),
+                OscScanEvent::OscExtra(OscExtraEvent::Notify(
+                    "Build".into(),
+                    "Finished!".into()
+                )),
+                OscScanEvent::OscExtra(OscExtraEvent::UserVar("branch".into(), "main".into())),
+                OscScanEvent::OscExtra(OscExtraEvent::Badge(Some("prod".into()))),
             ]
         );
     }
