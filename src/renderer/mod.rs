@@ -506,6 +506,7 @@ impl Renderer {
             (ShaderPreset::CyberGlitch, include_str!("../shaders/post_glitch.wgsl")),
             (ShaderPreset::Aurora, include_str!("../shaders/post_aurora.wgsl")),
             (ShaderPreset::Thermal, include_str!("../shaders/post_thermal.wgsl")),
+            (ShaderPreset::Fireworks, include_str!("../shaders/post_fireworks.wgsl")),
             (ShaderPreset::Screensaver, include_str!("../shaders/post_screensaver.wgsl")),
         ] {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {

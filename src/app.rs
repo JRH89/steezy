@@ -63,6 +63,9 @@ pub struct App {
     cursor_phys: PhysicsCursor,
     arcade: ArcadeTracker,
     manual_screensaver: bool,
+    shitshow_mode: bool,
+    last_shitshow_swap: Instant,
+    typed_line: String,
     keystroke_pulse: f32,
     error_pulse: f32,
     success_pulse: f32,
@@ -114,6 +117,9 @@ impl App {
             cursor_phys: PhysicsCursor::default(),
             arcade: ArcadeTracker::default(),
             manual_screensaver: false,
+            shitshow_mode: false,
+            last_shitshow_swap: now,
+            typed_line: String::new(),
             keystroke_pulse: 0.0,
             error_pulse: 0.0,
             success_pulse: 0.0,
@@ -195,6 +201,48 @@ impl App {
             pane.send_bytes(cmd.into_bytes());
         }
         self.show_toast(format!("Hivemind: spawned {agent} in worktree #{wt_id}"));
+    }
+
+    fn toggle_shitshow(&mut self) {
+        self.shitshow_mode = !self.shitshow_mode;
+        self.last_shitshow_swap = Instant::now();
+        if self.shitshow_mode {
+            self.config.shader = ShaderPreset::AcidTrip;
+            self.config.arcade_mode = true;
+            self.success_pulse = 1.0;
+            self.show_toast("CIRCUS: SHITSHOW MODE ENGAGED");
+        } else {
+            self.config.shader = ShaderPreset::Clean;
+            self.show_toast("Shitshow Mode: OFF");
+        }
+    }
+
+    fn try_magic_keyword(&mut self, word: &str) -> bool {
+        match match_magic_keyword(word) {
+            Some(MagicEffect::Shitshow) => {
+                self.shitshow_mode = true;
+                self.last_shitshow_swap = Instant::now();
+                self.config.shader = ShaderPreset::AcidTrip;
+                self.config.arcade_mode = true;
+                self.success_pulse = 1.0;
+                self.show_toast("CIRCUS: SHITSHOW MODE ENGAGED");
+                true
+            }
+            Some(MagicEffect::Shader(preset, msg)) => {
+                self.shitshow_mode = false;
+                self.config.shader = preset;
+                self.success_pulse = 1.0;
+                self.show_toast(msg);
+                true
+            }
+            Some(MagicEffect::Chill) => {
+                self.shitshow_mode = false;
+                self.config.shader = ShaderPreset::Clean;
+                self.show_toast("CHILL MODE");
+                true
+            }
+            None => false,
+        }
     }
 
     fn show_toast(&mut self, msg: impl Into<String>) {
@@ -514,6 +562,9 @@ impl App {
             }
             PaletteAction::TriggerScreensaver => {
                 self.manual_screensaver = true;
+            }
+            PaletteAction::ToggleShitshow => {
+                self.toggle_shitshow();
             }
             PaletteAction::ReloadConfig => {
                 self.config = Config::load();
@@ -876,7 +927,7 @@ impl App {
         }
 
         let focused = self.focused_pane();
-        let (app_cursor, kitty_disambiguate) = {
+        let (app_cursor, kitty_disambiguate, alt_screen) = {
             let Some(pane) = self.panes.get(&focused) else {
                 return;
             };
@@ -884,10 +935,36 @@ impl App {
             (
                 mode.contains(TermMode::APP_CURSOR),
                 mode.contains(TermMode::DISAMBIGUATE_ESC_CODES),
+                mode.contains(TermMode::ALT_SCREEN),
             )
         };
         let bytes = encode_key_event(event, self.modifiers, app_cursor, kitty_disambiguate);
         if !bytes.is_empty() {
+            if !alt_screen {
+                if bytes == b"\r" {
+                    let word = self.typed_line.clone();
+                    self.typed_line.clear();
+                    if self.try_magic_keyword(&word) {
+                        if let Some(pane) = self.panes.get(&focused) {
+                            pane.send_bytes(b"\x15".to_vec()); // Ctrl+U clears the line cleanly
+                        }
+                        return;
+                    }
+                } else if bytes == b"\x7f" {
+                    self.typed_line.pop();
+                } else if bytes == b"\x03" || bytes == b"\x15" {
+                    self.typed_line.clear();
+                } else if bytes.iter().all(|&b| (0x20..0x7f).contains(&b)) {
+                    if let Ok(s) = std::str::from_utf8(&bytes) {
+                        if self.typed_line.len() < 64 {
+                            self.typed_line.push_str(s);
+                        }
+                    }
+                }
+            } else {
+                self.typed_line.clear();
+            }
+
             if self.broadcast_input {
                 let mut ids = Vec::new();
                 self.tabs[self.active_tab].split_tree.pane_ids(&mut ids);
@@ -1276,6 +1353,20 @@ impl ApplicationHandler<AppEvent> for App {
                     }
                 }
 
+                if self.shitshow_mode && now.duration_since(self.last_shitshow_swap).as_secs_f32() >= 3.5 {
+                    self.last_shitshow_swap = now;
+                    self.config.shader = match self.config.shader {
+                        ShaderPreset::AcidTrip => ShaderPreset::Hyperspace,
+                        ShaderPreset::Hyperspace => ShaderPreset::Vortex,
+                        ShaderPreset::Vortex => ShaderPreset::Fireworks,
+                        ShaderPreset::Fireworks => ShaderPreset::CyberGlitch,
+                        ShaderPreset::CyberGlitch => ShaderPreset::SynthwaveGrid,
+                        ShaderPreset::SynthwaveGrid => ShaderPreset::Thermal,
+                        _ => ShaderPreset::AcidTrip,
+                    };
+                    self.keystroke_pulse = 1.0;
+                }
+
                 let screensaver_active = self.manual_screensaver
                     || (self.config.screensaver_secs > 0.0
                         && now.duration_since(self.last_activity).as_secs_f32()
@@ -1285,6 +1376,7 @@ impl ApplicationHandler<AppEvent> for App {
                     || self.error_pulse > 0.005
                     || self.success_pulse > 0.005
                     || screensaver_active
+                    || self.shitshow_mode
                     || matches!(
                         self.config.shader,
                         ShaderPreset::AcidTrip
@@ -1295,6 +1387,7 @@ impl ApplicationHandler<AppEvent> for App {
                             | ShaderPreset::CyberGlitch
                             | ShaderPreset::Aurora
                             | ShaderPreset::Thermal
+                            | ShaderPreset::Fireworks
                     );
 
                 if let Some((_, rect, snap)) = snapshots.iter().find(|(id, _, _)| *id == focused) {
@@ -1451,6 +1544,9 @@ impl ApplicationHandler<AppEvent> for App {
                 };
 
                 let mut mux_parts: Vec<String> = Vec::new();
+                if self.shitshow_mode {
+                    mux_parts.push("SHITSHOW".into());
+                }
                 if self.tabs[self.active_tab].zoomed_pane.is_some() {
                     mux_parts.push("ZOOMED".into());
                 }
@@ -1636,4 +1732,55 @@ pub fn encode_key_event(
         _ => {}
     }
     Vec::new()
+}
+
+#[derive(Debug, PartialEq)]
+enum MagicEffect {
+    Shitshow,
+    Shader(ShaderPreset, &'static str),
+    Chill,
+}
+
+fn match_magic_keyword(raw: &str) -> Option<MagicEffect> {
+    match raw.trim().to_lowercase().as_str() {
+        "shitshow" | "disco" | "circus" => Some(MagicEffect::Shitshow),
+        "warp" | "hyperspace" => Some(MagicEffect::Shader(
+            ShaderPreset::Hyperspace,
+            "WARP DRIVE ENGAGED",
+        )),
+        "trip" | "lsd" | "acid" => {
+            Some(MagicEffect::Shader(ShaderPreset::AcidTrip, "ACID TRIP"))
+        }
+        "matrix" => Some(MagicEffect::Shader(
+            ShaderPreset::MatrixRain,
+            "MATRIX MODE",
+        )),
+        "fireworks" | "party" => Some(MagicEffect::Shader(
+            ShaderPreset::Fireworks,
+            "FIREWORKS ENGAGED",
+        )),
+        "vortex" => Some(MagicEffect::Shader(ShaderPreset::Vortex, "VORTEX")),
+        "glitch" => Some(MagicEffect::Shader(
+            ShaderPreset::CyberGlitch,
+            "CYBER GLITCH",
+        )),
+        "chill" => Some(MagicEffect::Chill),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn magic_keywords_trigger_expected_modes() {
+        assert_eq!(match_magic_keyword("shitshow"), Some(MagicEffect::Shitshow));
+        assert_eq!(match_magic_keyword("chill"), Some(MagicEffect::Chill));
+        assert!(matches!(
+            match_magic_keyword("warp"),
+            Some(MagicEffect::Shader(ShaderPreset::Hyperspace, _))
+        ));
+        assert_eq!(match_magic_keyword("git status"), None);
+    }
 }

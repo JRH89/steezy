@@ -31,6 +31,7 @@ pub enum PaletteAction {
     ToggleArcadeMode,
     ToggleErrorShake,
     TriggerScreensaver,
+    ToggleShitshow,
     ReloadConfig,
     CopySelection,
     PasteClipboard,
@@ -267,6 +268,16 @@ impl CommandPalette {
                     title: "Pane: Close Current",
                     subtitle: "Ctrl+Shift+W",
                     action: PaletteAction::ClosePane,
+                },
+                PaletteItem {
+                    title: "CIRCUS: Toggle Shitshow Mode (Auto-Cycle Wild Shaders)",
+                    subtitle: "Or type 'shitshow' in any shell prompt",
+                    action: PaletteAction::ToggleShitshow,
+                },
+                PaletteItem {
+                    title: "Shader: Fireworks",
+                    subtitle: "Bursting neon fireworks & cursor sparks",
+                    action: PaletteAction::SetShader(ShaderPreset::Fireworks),
                 },
                 PaletteItem {
                     title: "Arcade: Toggle Combo & WPM Meter",
