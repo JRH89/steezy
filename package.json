@@ -1,0 +1,30 @@
+{
+  "name": "steezy",
+  "version": "0.1.0",
+  "description": "A native Rust + wgpu GPU-accelerated terminal multiplexer with 13 reactive WGSL shaders, Hivemind AI agent mode, physics cursor, and circus mode.",
+  "license": "MIT",
+  "bin": {
+    "steezy": "bin/steezy.js"
+  },
+  "files": [
+    "bin/steezy.js",
+    "README.md"
+  ],
+  "keywords": [
+    "terminal",
+    "terminal-emulator",
+    "multiplexer",
+    "wgpu",
+    "shaders",
+    "rust",
+    "hivemind",
+    "ai-agents"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "os": [
+    "linux",
+    "darwin"
+  ]
+}

@@ -1,0 +1,19 @@
+pkgname=steezy
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Native Rust + wgpu GPU-accelerated terminal multiplexer with reactive WGSL shaders and Hivemind mode"
+arch=('x86_64' 'aarch64')
+license=('MIT')
+depends=('vulkan-icd-loader' 'wayland' 'libxkbcommon' 'fontconfig' 'freetype2')
+makedepends=('cargo')
+source=()
+
+build() {
+  cd "$startdir/.."
+  cargo build --release --locked
+}
+
+package() {
+  cd "$startdir/.."
+  install -Dm755 "target/release/steezy" "$pkgdir/usr/bin/steezy"
+}
