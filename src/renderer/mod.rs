@@ -141,6 +141,12 @@ pub struct PaneRenderInput<'a> {
     pub _title: &'a str,
 }
 
+pub struct CachedPaneText {
+    hash: u64,
+    bg_quads: Vec<QuadInstance>,
+    buffers: Vec<(Buffer, f32, f32, Rect)>,
+}
+
 pub struct Renderer {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -183,6 +189,7 @@ pub struct Renderer {
     // Cached cell metrics & hit rects
     pub cell_w: f32,
     pub cell_h: f32,
+    cached_panes: HashMap<PaneId, CachedPaneText>,
     pub last_tab_rects: Vec<Rect>,
     pub last_new_tab_rect: Option<Rect>,
     pub last_overview_rects: Vec<(usize, Rect)>,
@@ -636,6 +643,7 @@ impl Renderer {
             overlay_text_renderer,
             cell_w,
             cell_h,
+            cached_panes: HashMap::new(),
             last_tab_rects: Vec::new(),
             last_new_tab_rect: None,
             last_overview_rects: Vec::new(),
@@ -771,7 +779,8 @@ impl Renderer {
         let mut bg_quads: Vec<QuadInstance> = Vec::with_capacity(256);
         let mut image_draws: Vec<wgpu::BindGroup> = Vec::new();
         let mut overlay_quads: Vec<QuadInstance> = Vec::with_capacity(32);
-        let mut term_buffers: Vec<(Buffer, f32, f32, Rect)> = Vec::new();
+        let mut editor_buffers: Vec<(Buffer, f32, f32, Rect)> = Vec::new();
+        let mut active_pane_ids: Vec<PaneId> = Vec::new();
         let mut overlay_buffers: Vec<(Buffer, f32, f32, Rect)> = Vec::new();
 
         let line_h = (config.font_size * config.line_height).ceil();
@@ -840,7 +849,7 @@ impl Renderer {
                     Shaping::Basic,
                 );
                 lnbuf.shape_until_scroll(&mut self.font_system, false);
-                term_buffers.push((lnbuf, 6.0, ry, ed_rect));
+                editor_buffers.push((lnbuf, 6.0, ry, ed_rect));
 
                 // Syntax-highlighted code line
                 let line_text = &ed.lines[line_idx];
@@ -870,7 +879,7 @@ impl Renderer {
                         Shaping::Advanced,
                     );
                     cbuf.shape_until_scroll(&mut self.font_system, false);
-                    term_buffers.push((cbuf, code_left, ry, ed_rect));
+                    editor_buffers.push((cbuf, code_left, ry, ed_rect));
                 }
             }
 
@@ -985,6 +994,7 @@ impl Renderer {
 
             let origin_x = pane.rect.x + pad + shake_offset[0];
             let origin_y = pane.rect.y + pad + shake_offset[1];
+            active_pane_ids.push(pane._id);
 
             // Upload & queue Kitty inline images for this pane
             for placement in &pane.kitty_images.placements {
@@ -1072,184 +1082,210 @@ impl Renderer {
                 }
             }
 
-            // Cell backgrounds, selection, and underlines
-            for cell in &pane.snapshot.cells {
-                if let Some(bg) = cell.bg {
-                    bg_quads.push(QuadInstance {
-                        rect: [
-                            origin_x + cell.col as f32 * self.cell_w,
-                            origin_y + cell.row as f32 * self.cell_h,
-                            self.cell_w + 0.5,
-                            self.cell_h + 0.5,
-                        ],
-                        color: bg.to_linear_array(),
-                    });
-                }
-                if cell.underline {
-                    bg_quads.push(QuadInstance {
-                        rect: [
-                            origin_x + cell.col as f32 * self.cell_w,
-                            origin_y + (cell.row as f32 + 1.0) * self.cell_h - 2.0,
-                            self.cell_w,
-                            1.5,
-                        ],
-                        color: cell.fg.to_linear_array(),
-                    });
-                }
-            }
+            let pane_hash = hash_pane_snapshot(pane.snapshot, pane.rect, config.font_size, shake_offset, &theme.name);
+            let needs_rebuild = self
+                .cached_panes
+                .get(&pane._id)
+                .is_none_or(|c| c.hash != pane_hash);
 
-            // Build grid-locked text runs per row so wide/PUA icons never shift subsequent columns.
-            #[derive(Clone, PartialEq)]
-            struct SpanStyle {
-                fg: Rgba,
-                bold: bool,
-                italic: bool,
-                custom_face_idx: Option<usize>,
-            }
-            struct GridRun {
-                start_col: usize,
-                row: usize,
-                spans: Vec<(String, SpanStyle)>,
-            }
+            if needs_rebuild {
+                let mut pane_quads: Vec<QuadInstance> = Vec::with_capacity(64);
+                let mut pane_buffers: Vec<(Buffer, f32, f32, Rect)> = Vec::new();
 
-            let mut row_cells: Vec<Vec<(usize, char, SpanStyle)>> =
-                vec![Vec::new(); pane.snapshot.rows];
-            for cell in &pane.snapshot.cells {
-                if cell.row >= pane.snapshot.rows {
-                    continue;
-                }
-                let ch = if cell.ch == '\0' { ' ' } else { cell.ch };
-                if let Some((bx, by, bw, bh, alpha)) =
-                    block_element_rect(ch, origin_x + cell.col as f32 * self.cell_w, origin_y + cell.row as f32 * self.cell_h, self.cell_w, self.cell_h)
-                {
-                    let mut col = cell.fg;
-                    col.a *= alpha;
-                    bg_quads.push(QuadInstance {
-                        rect: [bx, by, bw, bh],
-                        color: col.to_linear_array(),
-                    });
-                    continue;
-                }
-                if emit_box_drawing_quads(
-                    ch,
-                    origin_x + cell.col as f32 * self.cell_w,
-                    origin_y + cell.row as f32 * self.cell_h,
-                    self.cell_w,
-                    self.cell_h,
-                    cell.fg.to_linear_array(),
-                    &mut bg_quads,
-                ) {
-                    continue;
-                }
-                let custom_face_idx = if ('\u{E000}'..='\u{F8FF}').contains(&ch) {
-                    find_custom_font_for_char(&mut self.font_system, &self.omarchy_faces, ch)
-                } else {
-                    None
-                };
-                row_cells[cell.row].push((
-                    cell.col,
-                    ch,
-                    SpanStyle {
-                        fg: cell.fg,
-                        bold: cell.bold,
-                        italic: cell.italic,
-                        custom_face_idx,
-                    },
-                ));
-            }
-
-            let primary_family = if self.primary_font_family == "monospace" {
-                Family::Monospace
-            } else {
-                Family::Name(&self.primary_font_family)
-            };
-
-            let mut runs: Vec<GridRun> = Vec::new();
-            for (r_idx, cells) in row_cells.into_iter().enumerate() {
-                let mut cur_run: Option<GridRun> = None;
-                let mut expected_col = 0usize;
-                for (col, ch, style) in cells {
-                    if !ch.is_ascii() {
-                        if let Some(run) = cur_run.take() {
-                            runs.push(run);
-                        }
-                        let mut s = String::with_capacity(4);
-                        s.push(ch);
-                        runs.push(GridRun {
-                            start_col: col,
-                            row: r_idx,
-                            spans: vec![(s, style)],
+                // Cell backgrounds, selection, and underlines
+                for cell in &pane.snapshot.cells {
+                    if let Some(bg) = cell.bg {
+                        pane_quads.push(QuadInstance {
+                            rect: [
+                                origin_x + cell.col as f32 * self.cell_w,
+                                origin_y + cell.row as f32 * self.cell_h,
+                                self.cell_w + 0.5,
+                                self.cell_h + 0.5,
+                            ],
+                            color: bg.to_linear_array(),
                         });
-                        expected_col = col + 1;
+                    }
+                    if cell.underline {
+                        pane_quads.push(QuadInstance {
+                            rect: [
+                                origin_x + cell.col as f32 * self.cell_w,
+                                origin_y + (cell.row as f32 + 1.0) * self.cell_h - 2.0,
+                                self.cell_w,
+                                1.5,
+                            ],
+                            color: cell.fg.to_linear_array(),
+                        });
+                    }
+                }
+
+                // Build grid-locked text runs per row so wide/PUA icons never shift subsequent columns.
+                #[derive(Clone, PartialEq)]
+                struct SpanStyle {
+                    fg: Rgba,
+                    bold: bool,
+                    italic: bool,
+                    custom_face_idx: Option<usize>,
+                }
+                struct GridRun {
+                    start_col: usize,
+                    row: usize,
+                    spans: Vec<(String, SpanStyle)>,
+                }
+
+                let mut row_cells: Vec<Vec<(usize, char, SpanStyle)>> =
+                    vec![Vec::new(); pane.snapshot.rows];
+                for cell in &pane.snapshot.cells {
+                    if cell.row >= pane.snapshot.rows {
+                        continue;
+                    }
+                    let ch = if cell.ch == '\0' { ' ' } else { cell.ch };
+                    if let Some((bx, by, bw, bh, alpha)) = block_element_rect(
+                        ch,
+                        origin_x + cell.col as f32 * self.cell_w,
+                        origin_y + cell.row as f32 * self.cell_h,
+                        self.cell_w,
+                        self.cell_h,
+                    ) {
+                        let mut col = cell.fg;
+                        col.a *= alpha;
+                        pane_quads.push(QuadInstance {
+                            rect: [bx, by, bw, bh],
+                            color: col.to_linear_array(),
+                        });
+                        continue;
+                    }
+                    if emit_box_drawing_quads(
+                        ch,
+                        origin_x + cell.col as f32 * self.cell_w,
+                        origin_y + cell.row as f32 * self.cell_h,
+                        self.cell_w,
+                        self.cell_h,
+                        cell.fg.to_linear_array(),
+                        &mut pane_quads,
+                    ) {
+                        continue;
+                    }
+                    let custom_face_idx = if ('\u{E000}'..='\u{F8FF}').contains(&ch) {
+                        find_custom_font_for_char(&mut self.font_system, &self.omarchy_faces, ch)
                     } else {
-                        let same_cont = cur_run
-                            .as_ref()
-                            .is_some_and(|_| col == expected_col);
-                        if !same_cont {
+                        None
+                    };
+                    row_cells[cell.row].push((
+                        cell.col,
+                        ch,
+                        SpanStyle {
+                            fg: cell.fg,
+                            bold: cell.bold,
+                            italic: cell.italic,
+                            custom_face_idx,
+                        },
+                    ));
+                }
+
+                let primary_family = if self.primary_font_family == "monospace" {
+                    Family::Monospace
+                } else {
+                    Family::Name(&self.primary_font_family)
+                };
+
+                let mut runs: Vec<GridRun> = Vec::new();
+                for (r_idx, cells) in row_cells.into_iter().enumerate() {
+                    let mut cur_run: Option<GridRun> = None;
+                    let mut expected_col = 0usize;
+                    for (col, ch, style) in cells {
+                        if !ch.is_ascii() {
                             if let Some(run) = cur_run.take() {
                                 runs.push(run);
                             }
-                            cur_run = Some(GridRun {
+                            let mut s = String::with_capacity(4);
+                            s.push(ch);
+                            runs.push(GridRun {
                                 start_col: col,
                                 row: r_idx,
-                                spans: Vec::new(),
+                                spans: vec![(s, style)],
                             });
-                        }
-                        let run = cur_run.as_mut().unwrap();
-                        if let Some((last_str, last_style)) = run.spans.last_mut() {
-                            if *last_style == style {
-                                last_str.push(ch);
-                                expected_col = col + 1;
-                                continue;
+                            expected_col = col + 1;
+                        } else {
+                            let same_cont = cur_run.as_ref().is_some_and(|_| col == expected_col);
+                            if !same_cont {
+                                if let Some(run) = cur_run.take() {
+                                    runs.push(run);
+                                }
+                                cur_run = Some(GridRun {
+                                    start_col: col,
+                                    row: r_idx,
+                                    spans: Vec::new(),
+                                });
                             }
+                            let run = cur_run.as_mut().unwrap();
+                            if let Some((last_str, last_style)) = run.spans.last_mut() {
+                                if *last_style == style {
+                                    last_str.push(ch);
+                                    expected_col = col + 1;
+                                    continue;
+                                }
+                            }
+                            let mut s = String::with_capacity(16);
+                            s.push(ch);
+                            run.spans.push((s, style));
+                            expected_col = col + 1;
                         }
-                        let mut s = String::with_capacity(16);
-                        s.push(ch);
-                        run.spans.push((s, style));
-                        expected_col = col + 1;
+                    }
+                    if let Some(run) = cur_run {
+                        runs.push(run);
                     }
                 }
-                if let Some(run) = cur_run {
-                    runs.push(run);
+
+                for run in runs {
+                    let rx = origin_x + run.start_col as f32 * self.cell_w;
+                    let ry = origin_y + run.row as f32 * self.cell_h;
+                    let max_w = (pane.rect.w - (rx - pane.rect.x) - pad).max(self.cell_w * 2.0);
+                    let mut buf = Buffer::new(&mut self.font_system, metrics);
+                    buf.set_size(&mut self.font_system, Some(max_w), Some(self.cell_h + 4.0));
+
+                    let built: Vec<(String, Attrs)> = run
+                        .spans
+                        .into_iter()
+                        .map(|(text, style)| {
+                            let c = to_glyphon_color(style.fg);
+                            let fam = style
+                                .custom_face_idx
+                                .map(|idx| Family::Name(self.omarchy_faces[idx].1.as_str()))
+                                .unwrap_or(primary_family);
+                            let mut attrs = Attrs::new().family(fam).color(c);
+                            if style.bold {
+                                attrs = attrs.weight(Weight::BOLD);
+                            }
+                            if style.italic {
+                                attrs = attrs.style(Style::Italic);
+                            }
+                            (text, attrs)
+                        })
+                        .collect();
+                    let span_refs: Vec<(&str, Attrs)> =
+                        built.iter().map(|(s, a)| (s.as_str(), a.clone())).collect();
+                    buf.set_rich_text(
+                        &mut self.font_system,
+                        span_refs,
+                        Attrs::new().family(primary_family),
+                        Shaping::Advanced,
+                    );
+                    buf.shape_until_scroll(&mut self.font_system, false);
+                    pane_buffers.push((buf, rx, ry, pane.rect));
                 }
+
+                self.cached_panes.insert(
+                    pane._id,
+                    CachedPaneText {
+                        hash: pane_hash,
+                        bg_quads: pane_quads,
+                        buffers: pane_buffers,
+                    },
+                );
             }
 
-            for run in runs {
-                let rx = origin_x + run.start_col as f32 * self.cell_w;
-                let ry = origin_y + run.row as f32 * self.cell_h;
-                let max_w = (pane.rect.w - (rx - pane.rect.x) - pad).max(self.cell_w * 2.0);
-                let mut buf = Buffer::new(&mut self.font_system, metrics);
-                buf.set_size(&mut self.font_system, Some(max_w), Some(self.cell_h + 4.0));
-
-                let built: Vec<(String, Attrs)> = run
-                    .spans
-                    .into_iter()
-                    .map(|(text, style)| {
-                        let c = to_glyphon_color(style.fg);
-                        let fam = style
-                            .custom_face_idx
-                            .map(|idx| Family::Name(self.omarchy_faces[idx].1.as_str()))
-                            .unwrap_or(primary_family);
-                        let mut attrs = Attrs::new().family(fam).color(c);
-                        if style.bold {
-                            attrs = attrs.weight(Weight::BOLD);
-                        }
-                        if style.italic {
-                            attrs = attrs.style(Style::Italic);
-                        }
-                        (text, attrs)
-                    })
-                    .collect();
-                let span_refs: Vec<(&str, Attrs)> =
-                    built.iter().map(|(s, a)| (s.as_str(), a.clone())).collect();
-                buf.set_rich_text(
-                    &mut self.font_system,
-                    span_refs,
-                    Attrs::new().family(primary_family),
-                    Shaping::Advanced,
-                );
-                buf.shape_until_scroll(&mut self.font_system, false);
-                term_buffers.push((buf, rx, ry, pane.rect));
+            if let Some(cached) = self.cached_panes.get(&pane._id) {
+                bg_quads.extend_from_slice(&cached.bg_quads);
             }
 
             // Physics cursor + trail on focused pane
@@ -2104,8 +2140,13 @@ impl Renderer {
         }
 
         // Prepare glyphon text areas
-        let term_areas: Vec<TextArea> = term_buffers
+        let cached_iter = active_pane_ids
             .iter()
+            .filter_map(|id| self.cached_panes.get(id))
+            .flat_map(|c| c.buffers.iter());
+        let term_areas: Vec<TextArea> = editor_buffers
+            .iter()
+            .chain(cached_iter)
             .map(|(buf, left, top, rect)| TextArea {
                 buffer: buf,
                 left: *left,
@@ -2354,6 +2395,39 @@ fn to_glyphon_color(c: Rgba) -> GlyphonColor {
         (c.b * 255.0).round() as u8,
         (c.a * 255.0).round() as u8,
     )
+}
+
+fn hash_pane_snapshot(
+    snap: &PaneSnapshot,
+    rect: Rect,
+    font_size: f32,
+    shake_offset: [f32; 2],
+    theme_name: &str,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    snap.rows.hash(&mut h);
+    rect.x.to_bits().hash(&mut h);
+    rect.y.to_bits().hash(&mut h);
+    rect.w.to_bits().hash(&mut h);
+    rect.h.to_bits().hash(&mut h);
+    font_size.to_bits().hash(&mut h);
+    shake_offset[0].to_bits().hash(&mut h);
+    shake_offset[1].to_bits().hash(&mut h);
+    theme_name.hash(&mut h);
+    for c in &snap.cells {
+        c.col.hash(&mut h);
+        c.row.hash(&mut h);
+        c.ch.hash(&mut h);
+        c.fg.r.to_bits().hash(&mut h);
+        c.fg.g.to_bits().hash(&mut h);
+        c.fg.b.to_bits().hash(&mut h);
+        c.bg.map(|b| (b.r.to_bits(), b.g.to_bits(), b.b.to_bits(), b.a.to_bits())).hash(&mut h);
+        c.bold.hash(&mut h);
+        c.italic.hash(&mut h);
+        c.underline.hash(&mut h);
+    }
+    h.finish()
 }
 
 fn block_element_rect(ch: char, x: f32, y: f32, w: f32, h: f32) -> Option<(f32, f32, f32, f32, f32)> {
