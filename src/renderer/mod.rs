@@ -24,6 +24,8 @@ pub struct HivemindView<'a> {
     pub local: &'a [HivemindAgentEntry],
     /// Focused session, for the status line: `#7 claude · steezy · main · working`.
     pub status_line: &'a str,
+    /// Hive's tree view: agents under their spaces, no AGENTS list.
+    pub tree: bool,
 }
 
 /// What a click in the Hivemind sidebar hit.
@@ -1641,9 +1643,14 @@ impl Renderer {
 
         // Top Tab Bar + Shader/Theme HUD badge
         let sw = self.surface_config.width as f32;
+        // Same glass as a pane: theme background over the accent border colour.
         overlay_quads.push(QuadInstance {
             rect: [0.0, 0.0, sw, TAB_BAR_H],
-            color: Rgba { a: 1.0, ..theme.background }.to_linear_array(),
+            color: theme.border_active.to_linear_array(),
+        });
+        overlay_quads.push(QuadInstance {
+            rect: [0.0, 0.0, sw, TAB_BAR_H],
+            color: theme.background.to_linear_array(),
         });
         overlay_quads.push(QuadInstance {
             rect: [0.0, TAB_BAR_H - 1.0, sw, 1.0],
@@ -1992,7 +1999,7 @@ impl Renderer {
                     &mut self.font_system,
                     [
                         (
-                            item.title,
+                            item.title.as_ref(),
                             Attrs::new()
                                 .family(Family::Monospace)
                                 .color(to_glyphon_color(title_col)),
@@ -2004,7 +2011,7 @@ impl Renderer {
                                 .color(to_glyphon_color(theme.ansi[8])),
                         ),
                         (
-                            item.subtitle,
+                            item.subtitle.as_ref(),
                             Attrs::new()
                                 .family(Family::Monospace)
                                 .color(to_glyphon_color(theme.ansi[8])),
@@ -2220,13 +2227,15 @@ impl Renderer {
                 w: HIVEMIND_SIDEBAR_W,
                 h: (sh - sb_top).max(1.0),
             };
+            // Same glass as a pane: theme background over the accent border
+            // colour, which also leaves a 1px border on the right.
             overlay_quads.push(QuadInstance {
                 rect: [sb_rect.x, sb_rect.y, sb_rect.w, sb_rect.h],
-                color: theme.border_inactive.to_linear_array(),
+                color: theme.border_active.to_linear_array(),
             });
             overlay_quads.push(QuadInstance {
                 rect: [sb_rect.x, sb_rect.y + 1.0, sb_rect.w - 1.0, sb_rect.h - 1.0],
-                color: Rgba { a: 1.0, ..theme.background }.to_linear_array(),
+                color: theme.background.to_linear_array(),
             });
             let cursor_row = Rgba { a: 0.45, ..theme.selection };
             let muted = theme.ansi[8];
@@ -2266,7 +2275,7 @@ impl Renderer {
             y += line_h * 1.6;
 
             // SPACES: two lines each, at most about half the height.
-            let spaces_bottom = sb_top + (bottom - sb_top) * 0.55;
+            let spaces_bottom = if hm.tree { bottom - line_h * 3.0 } else { sb_top + (bottom - sb_top) * 0.55 };
             for sp in hm.spaces {
                 if y + line_h * 2.0 > spaces_bottom {
                     break;
@@ -2291,6 +2300,35 @@ impl Renderer {
                     text(&sp.git, bx, y + line_h, (inner_w - bx + left).max(30.0), theme.accent, false, false);
                 }
                 y += line_h * 2.0 + 4.0;
+                if hm.tree {
+                    // The space's agents, one line each, under it.
+                    for a in hm.agents.iter().filter(|a| a.space == sp.id) {
+                        if y + line_h > spaces_bottom {
+                            break;
+                        }
+                        let rect = Rect { x: 6.0, y: y - 2.0, w: HIVEMIND_SIDEBAR_W - 13.0, h: line_h + 2.0 };
+                        self.last_hivemind_hits.push((SidebarHit::Session(a.id), rect));
+                        if a.shown != Shown::No {
+                            overlay_quads.push(QuadInstance {
+                                rect: [rect.x + 18.0, rect.y + 2.0, 2.0, line_h - 2.0],
+                                color: if a.shown == Shown::Focused { theme.accent } else { Rgba { a: 0.5, ..theme.accent } }
+                                    .to_linear_array(),
+                            });
+                        }
+                        text(a.dot, left + 20.0, y, 20.0, tone_col(a.tone), false, false);
+                        let col = match (a.shown == Shown::Focused, a.alive) {
+                            (true, _) => theme.accent,
+                            (false, true) => theme.foreground,
+                            (false, false) => muted,
+                        };
+                        let label = if a.worktree { format!("wt {}", a.detail) } else { a.detail.clone() };
+                        text(&label, left + 38.0, y, inner_w - 62.0, col, a.shown == Shown::Focused, false);
+                        if a.number <= 9 {
+                            text(&a.number.to_string(), left, y, inner_w, muted, false, true);
+                        }
+                        y += line_h + 2.0;
+                    }
+                }
             }
             if hm.spaces.is_empty() {
                 text("no spaces yet", left + 20.0, y, inner_w, muted, false, false);
@@ -2313,13 +2351,16 @@ impl Renderer {
             });
             y += 12.0;
 
-            text("AGENTS", left, y, inner_w, muted, true, false);
-            y += line_h * 1.6;
-            if hm.agents.is_empty() {
+            let flat_agents: &[AgentRow] = if hm.tree { &[] } else { hm.agents };
+            if !hm.tree {
+                text("AGENTS", left, y, inner_w, muted, true, false);
+                y += line_h * 1.6;
+            }
+            if hm.agents.is_empty() && !hm.tree {
                 text("none: run one in a tab", left + 20.0, y, inner_w, muted, false, false);
                 y += line_h;
             }
-            for a in hm.agents {
+            for a in flat_agents {
                 if y + line_h * 2.0 > bottom {
                     break;
                 }

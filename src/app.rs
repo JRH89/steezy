@@ -37,15 +37,22 @@ use winit::window::{Window, WindowAttributes, WindowId};
 /// What a right-click menu item does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MenuAction {
-    CloseTab(usize),
-    CloseOtherTabs(usize),
+    CloseTab(u64),
+    CloseOtherTabs(u64),
+    RenameTab(u64),
+    SplitWith(SplitDir),
+    MoveSpace(u64, isize),
     NewTab,
     SplitRight,
     SplitDown,
     OpenSession(u64),
-    TerminateSession(u64),
     OpenSpace(u64),
     NewTerminalIn(u64),
+    RenameSpace(u64),
+    CloseSpace(u64),
+    RenameSession(u64),
+    SplitSession(u64, SplitDir),
+    TerminateAsk(u64),
 }
 
 struct ContextMenu {
@@ -91,6 +98,14 @@ pub struct App {
     /// Agents that finished a turn while you weren't looking (Hive's ✓).
     hive_done: std::collections::HashSet<u64>,
     hive_last_status: HashMap<u64, hive_protocol::AgentStatus>,
+    /// What each entry of an open palette pick list stands for.
+    pick: Vec<Pick>,
+    /// Hive's space order (space roots), shared with Hive's `space-order`.
+    space_order: Vec<String>,
+    /// The active tab's space last frame, so a `cd` can carry the view.
+    last_tab_space: Option<(u64, Option<u64>)>,
+    /// The focused Hive session last frame (for the shared-folder warning).
+    last_focus_session: Option<u64>,
     /// Tab indices in tab-bar order, as last drawn.
     shown_tabs: Vec<usize>,
     broadcast_input: bool,
@@ -105,6 +120,8 @@ pub struct App {
     last_activity: Instant,
     last_config_check: Instant,
     config_mtime: Option<SystemTime>,
+    /// Last seen change of Omarchy's colors.toml, for the Omarchy theme.
+    omarchy_mtime: Option<SystemTime>,
     cursor_phys: PhysicsCursor,
     arcade: ArcadeTracker,
     manual_screensaver: bool,
@@ -176,6 +193,10 @@ impl App {
             shown_space: None,
             hive_done: std::collections::HashSet::new(),
             hive_last_status: HashMap::new(),
+            pick: Vec::new(),
+            space_order: load_space_order(),
+            last_tab_space: None,
+            last_focus_session: None,
             shown_tabs: Vec::new(),
             broadcast_input: false,
             dragging_divider: None,
@@ -186,6 +207,7 @@ impl App {
             last_frame: now,
             last_activity: now,
             last_config_check: now,
+            omarchy_mtime: None,
             config_mtime: Config::config_path()
                 .and_then(|p| std::fs::metadata(p).ok())
                 .and_then(|m| m.modified().ok()),
@@ -393,9 +415,25 @@ impl App {
 
     /// Shows a daemon session: focuses its pane, or opens it in a new tab.
     fn open_hive_session(&mut self, session: u64) {
+        self.open_hive_session_in(session, None);
+    }
+
+    /// Opens a Hive session: focuses it if already open, otherwise in a new
+    /// tab, or beside the focused pane when `split` is given.
+    fn open_hive_session_in(&mut self, session: u64, split: Option<SplitDir>) {
         let Some(link) = self.hive.clone() else {
             return;
         };
+        // Ended when an earlier hived stopped: can't attach, so relaunch.
+        let lost = link.with_state(|s| {
+            s.sessions
+                .get(&session)
+                .is_some_and(|i| i.state == hive_protocol::SessionState::Lost)
+        });
+        if lost {
+            self.relaunch(session);
+            return;
+        }
         if let Some(pane) = link.pane_of(session) {
             if let Some(idx) = self.tabs.iter().position(|t| {
                 let mut ids = Vec::new();
@@ -430,11 +468,23 @@ impl App {
             self.config.scrollback_lines,
             self.proxy.clone(),
         );
+        let space = link.with_state(|s| s.sessions.get(&session).map(|i| i.workspace));
         match TerminalPane::from_hive(pane_id, term, tx, size, title) {
             Ok(pane) => {
                 self.panes.insert(pane_id, pane);
-                self.tabs.push(Tab::new(tab_id, pane_id));
-                self.active_tab = self.tabs.len() - 1;
+                if let Some(dir) = split.filter(|_| !self.tabs.is_empty()) {
+                    let tab = &mut self.tabs[self.active_tab];
+                    if tab.split_tree.split_pane(tab.focused_pane, pane_id, dir) {
+                        tab.focused_pane = pane_id;
+                    }
+                } else {
+                    self.tabs.push(Tab::new(tab_id, pane_id));
+                    self.active_tab = self.tabs.len() - 1;
+                    // Show the session's space, so its tab is in the tab bar.
+                    if space.is_some() {
+                        self.shown_space = space;
+                    }
+                }
                 self.relayout_active_tab();
             }
             Err(e) => log::error!("Failed to open hive session: {e}"),
@@ -514,13 +564,500 @@ impl App {
     }
 
     /// Opens Hive's task board (`hive board`) in a new tab of this space.
-    fn open_hive_board(&mut self) {
+    fn tab_index(&self, id: u64) -> Option<usize> {
+        self.tabs.iter().position(|t| t.id == id)
+    }
+
+    /// Hive's own config (agents, integrations, layouts).
+    fn hive_config(&self) -> hive_core::config::Config {
+        let paths = hive_core::paths::Paths::resolve();
+        hive_core::config::Config::load(&paths.config_file).unwrap_or_default()
+    }
+
+    fn space_root(&self) -> Option<PathBuf> {
+        let id = self.current_space()?;
+        self.hive
+            .as_ref()?
+            .with_state(|s| s.workspaces.get(&id).map(|w| PathBuf::from(&w.root)))
+    }
+
+    fn space_label(&self) -> String {
+        let id = self.current_space();
+        self.hive
+            .as_ref()
+            .and_then(|h| h.with_state(|s| id.and_then(|i| s.workspaces.get(&i)).map(|w| w.name.clone())))
+            .unwrap_or_else(|| "here".into())
+    }
+
+    /// Starts `launch` in a new tab or beside the focused pane.
+    fn launch_in(&mut self, launch: Launch, place: Place) {
         self.ensure_hive();
-        let mut launch = Launch::agent("shell");
-        launch.cwd = self.focused_cwd();
-        launch.workspace = self.current_space();
-        launch.input = Some("hive board\r".into());
-        self.new_tab_with(Some(launch));
+        match place {
+            Place::Tab => self.new_tab_with(Some(launch)),
+            Place::Right => self.split_with(SplitDir::Horizontal, Some(launch)),
+            Place::Down => self.split_with(SplitDir::Vertical, Some(launch)),
+        }
+        self.request_redraw();
+    }
+
+    /// Like Hive's tool panes: shows the running session already doing
+    /// this, or starts `argv` as agent `agent` in this space.
+    fn open_tool(&mut self, agent: &str, argv: Vec<String>, label: String, cwd: Option<PathBuf>, place: Place) {
+        let cwd = cwd.or_else(|| self.focused_cwd());
+        if let (Some(h), Some(dir)) = (self.hive.as_ref(), cwd.as_ref()) {
+            let dir = dir.display().to_string();
+            let open = h.with_state(|s| {
+                s.sessions
+                    .values()
+                    .find(|i| {
+                        i.agent == agent
+                            && i.state == hive_protocol::SessionState::Running
+                            && i.cwd == dir
+                            && i.command.get(1..) == argv.get(1..)
+                    })
+                    .map(|i| i.id)
+            });
+            if let Some(id) = open {
+                return self.open_hive_session(id);
+            }
+        }
+        let mut l = Launch::tool(agent, argv, label);
+        l.cwd = cwd;
+        l.workspace = self.current_space();
+        self.launch_in(l, place);
+    }
+
+    /// Review (lazygit, tig or git diff) or pull request checks, with
+    /// Hive's `[integrations.review]` / `[integrations.github]` commands.
+    fn open_review(&mut self, github: bool) {
+        let cfg = self.hive_config();
+        let tool = if github { &cfg.integrations.github } else { &cfg.integrations.review };
+        let argv: Vec<String> = if !tool.command.is_empty() {
+            tool.command.clone()
+        } else if github {
+            ["gh", "pr", "checks", "--watch"].map(String::from).to_vec()
+        } else {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let has = |c: &str| hive_core::launch::find_executable(c, &path).is_some();
+            let a: &[&str] = if has("lazygit") {
+                &["lazygit"]
+            } else if has("tig") {
+                &["tig", "status"]
+            } else {
+                &["git", "-p", "diff", "HEAD"]
+            };
+            a.iter().map(|s| s.to_string()).collect()
+        };
+        let place = place_of(tool.open_in);
+        let cwd = self.focused_cwd();
+        let name = cwd.as_deref().map(hive_workspace::default_name).unwrap_or_default();
+        let (agent, word) = if github { ("checks", "checks") } else { ("review", "review") };
+        self.open_tool(agent, argv, format!("{word} · {name}"), cwd, place);
+    }
+
+    /// Token usage and cost (`[integrations.usage]`, ccusage by default).
+    fn open_usage(&mut self) {
+        let cfg = self.hive_config();
+        let tool = &cfg.integrations.usage;
+        let argv: Vec<String> = if tool.command.is_empty() {
+            ["ccusage", "blocks", "--live"].map(String::from).to_vec()
+        } else {
+            tool.command.clone()
+        };
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        if hive_core::launch::find_executable(&argv[0], &path).is_none() {
+            return self.show_toast(format!(
+                "{} isn't installed: `npm i -g ccusage`, or set [integrations.usage] command",
+                argv[0]
+            ));
+        }
+        let place = place_of(tool.open_in);
+        self.open_tool("usage", argv, "usage".into(), None, place);
+    }
+
+    /// Hive's notes app on the space's Obsidian vault.
+    fn open_notes(&mut self) {
+        let Some(cwd) = self.focused_cwd() else { return };
+        let root = self.space_root().unwrap_or_else(|| cwd.clone());
+        let Some(vault) = hive_workspace::find_obsidian_vault(&cwd, &root) else {
+            return self.show_toast(format!(
+                "No Obsidian vault (a folder with .obsidian/) in {}",
+                self.space_label()
+            ));
+        };
+        let cfg = self.hive_config();
+        let obsidian = &cfg.integrations.obsidian;
+        let argv: Vec<String> = if obsidian.agent.is_empty() {
+            vec!["hive".into(), "notes".into(), ".".into()]
+        } else {
+            match cfg.agent(&obsidian.agent) {
+                Some(def) => std::iter::once(def.command).chain(def.args).collect(),
+                None => {
+                    return self.show_toast(format!(
+                        "[integrations.obsidian] agent `{}` is not defined",
+                        obsidian.agent
+                    ))
+                }
+            }
+        };
+        let label = format!("notes · {}", hive_workspace::default_name(&vault));
+        let place = place_of(obsidian.open_in);
+        self.open_tool("notes", argv, label, Some(vault), place);
+    }
+
+    /// Hive's "Run task": just / npm / make / cargo tasks, picked from a list.
+    fn pick_task(&mut self) {
+        let dirs: Vec<PathBuf> = [self.focused_cwd(), self.space_root()].into_iter().flatten().collect();
+        let Some((tasks, dir)) = dirs
+            .into_iter()
+            .map(|d| (hive_workspace::find_tasks(&d), d))
+            .find(|(t, _)| !t.is_empty())
+        else {
+            return self.show_toast("No tasks found (justfile, package.json, Makefile or Cargo.toml)");
+        };
+        let entries = tasks.iter().map(|t| (t.title.clone(), dir.display().to_string())).collect();
+        self.pick = tasks
+            .into_iter()
+            .map(|t| Pick::Task { argv: t.argv, title: t.title, dir: dir.clone() })
+            .collect();
+        self.palette.open_pick(entries);
+    }
+
+    /// Hive's layouts (`[layouts.<name>]`): the one meant for this space
+    /// opens straight away; otherwise pick one.
+    fn pick_layout(&mut self) {
+        let cfg = self.hive_config();
+        if cfg.layouts.is_empty() {
+            return self.show_toast("No layouts yet: add a [layouts.<name>] to Hive's config.toml");
+        }
+        let space = self.space_label();
+        let meant = cfg.layouts.iter().find(|(_, l)| l.spaces.contains(&space)).map(|(n, _)| n.clone());
+        if let Some(name) = meant.or_else(|| (cfg.layouts.len() == 1).then(|| cfg.layouts.keys().next().cloned()).flatten()) {
+            return self.apply_layout(&name);
+        }
+        let entries = cfg
+            .layouts
+            .iter()
+            .map(|(n, l)| (n.clone(), format!("{} pane(s)", l.panes.len())))
+            .collect();
+        self.pick = cfg.layouts.keys().map(|n| Pick::Layout(n.clone())).collect();
+        self.palette.open_pick(entries);
+    }
+
+    fn apply_layout(&mut self, name: &str) {
+        let cfg = self.hive_config();
+        let Some(layout) = cfg.layouts.get(name).cloned() else { return };
+        if layout.panes.is_empty() {
+            return self.show_toast(format!("layout {name} has no panes"));
+        }
+        let root = self.space_root().or_else(|| self.focused_cwd());
+        let ws = self.current_space();
+        for (i, p) in layout.panes.iter().enumerate() {
+            let label = (!p.label.is_empty()).then(|| p.label.clone());
+            let mut l = if p.run.is_empty() {
+                let mut l = Launch::agent(&p.agent);
+                l.label = label;
+                l
+            } else {
+                Launch::tool("layout", p.run.clone(), label.unwrap_or_else(|| p.run.join(" ")))
+            };
+            l.cwd = root.clone();
+            l.workspace = ws;
+            let place = match (i, p.split) {
+                (0, _) => Place::Tab,
+                (_, hive_core::config::SplitDir::Right) => Place::Right,
+                (_, hive_core::config::SplitDir::Down) => Place::Down,
+            };
+            self.launch_in(l, place);
+        }
+        self.show_toast(format!("Opening layout {name}"));
+    }
+
+    /// Hive's settings live in its config.toml: open it in an editor.
+    fn open_hive_settings(&mut self) {
+        let paths = hive_core::paths::Paths::resolve();
+        let editor = std::env::var("VISUAL")
+            .or_else(|_| std::env::var("EDITOR"))
+            .unwrap_or_else(|_| "nano".into());
+        let mut argv: Vec<String> = editor.split_whitespace().map(String::from).collect();
+        argv.push(paths.config_file.display().to_string());
+        let dir = paths.config_file.parent().map(|p| p.to_path_buf());
+        self.open_tool("settings", argv, "settings".into(), dir, Place::Tab);
+    }
+
+    /// Hive's "New terminal with…": pick an agent (or a shell).
+    fn pick_new_with(&mut self, place: Place, worktree: bool) {
+        let cfg = self.hive_config();
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let mut agents: Vec<(String, String)> = cfg
+            .agents()
+            .into_iter()
+            .filter(|(_, d)| hive_core::launch::find_executable(&d.command, &path).is_some())
+            .map(|(n, d)| (n, std::iter::once(d.command).chain(d.args).collect::<Vec<_>>().join(" ")))
+            .collect();
+        agents.sort_by_key(|(n, _)| (n != "shell", n.clone()));
+        if !agents.iter().any(|(n, _)| n == "shell") {
+            agents.insert(0, ("shell".into(), "a terminal".into()));
+        }
+        self.pick = agents
+            .iter()
+            .map(|(n, _)| Pick::Agent { agent: n.clone(), place, worktree })
+            .collect();
+        self.palette.open_pick(agents);
+    }
+
+    /// Hive's worktree terminal: a shell in its own git worktree and branch.
+    fn new_worktree_terminal(&mut self) {
+        let repo = self.current_space().and_then(|id| {
+            self.hive.as_ref().and_then(|h| h.with_state(|s| s.workspaces.get(&id).map(|w| w.is_repo)))
+        });
+        if repo != Some(true) {
+            return self.show_toast(
+                "This space isn't a git repository, so it can't have worktrees. cd into a repo first",
+            );
+        }
+        let mut l = Launch::agent("shell");
+        l.cwd = self.focused_cwd();
+        l.workspace = self.current_space();
+        l.worktree = true;
+        self.launch_in(l, Place::Tab);
+    }
+
+    /// Hive's session search: every session in every space.
+    fn search_sessions(&mut self) {
+        let Some(h) = self.hive.clone() else {
+            return self.show_toast("Hivemind isn't connected");
+        };
+        let rows: Vec<(u64, String, String)> = h.with_state(|s| {
+            s.sessions
+                .values()
+                .map(|i| {
+                    let space = s.workspaces.get(&i.workspace).map(|w| w.name.clone()).unwrap_or_default();
+                    let state = if i.state.is_alive() { "running" } else { "ended" };
+                    (
+                        i.id,
+                        format!("#{} {}", i.id, crate::hivemind::session_name(i)),
+                        format!("{space} · {} · {state}", i.branch.clone().unwrap_or_default()),
+                    )
+                })
+                .collect()
+        });
+        if rows.is_empty() {
+            return self.show_toast("No sessions yet");
+        }
+        self.pick = rows.iter().map(|(id, _, _)| Pick::Session(*id)).collect();
+        self.palette.open_pick(rows.into_iter().map(|(_, t, d)| (t, d)).collect());
+    }
+
+    /// Hive's "Restore sessions": relaunch every session that ended when
+    /// an earlier hived stopped.
+    fn restore_sessions(&mut self) {
+        let Some(h) = self.hive.clone() else { return };
+        let lost: Vec<u64> = h.with_state(|s| {
+            s.sessions
+                .values()
+                .filter(|i| i.state == hive_protocol::SessionState::Lost)
+                .map(|i| i.id)
+                .collect()
+        });
+        if lost.is_empty() {
+            return self.show_toast("No ended sessions to restore");
+        }
+        let n = lost.len();
+        for id in lost {
+            self.relaunch(id);
+        }
+        self.show_toast(format!("Restoring {n} session(s)…"));
+    }
+
+    /// Starts an ended session again in a new tab (resuming its agent's
+    /// conversation where it can) and removes the ended one.
+    fn relaunch(&mut self, id: u64) {
+        let Some(h) = self.hive.clone() else { return };
+        let cfg = self.hive_config();
+        let size = hive_protocol::TermSize { rows: 24, cols: 80 };
+        let Some(req) = h.with_state(|s| {
+            s.sessions
+                .get(&id)
+                .map(|i| crate::hive_link::relaunch_request(i, &cfg, &s.workspaces, size))
+        }) else {
+            return;
+        };
+        let mut l = Launch::agent(&req.agent);
+        l.request = Some(Box::new(req));
+        l.replaces = Some(id);
+        self.launch_in(l, Place::Tab);
+    }
+
+    /// Spaces in sidebar order (Hive's order file, then id).
+    fn ordered_spaces(&self, all: bool) -> Vec<u64> {
+        let Some(h) = self.hive.as_ref() else { return Vec::new() };
+        let shown = self.shown_space;
+        h.with_state(|s| {
+            let mut ids: Vec<u64> = s
+                .workspaces
+                .values()
+                .filter(|w| all || Some(w.id) == shown || s.sessions.values().any(|i| i.workspace == w.id))
+                .map(|w| w.id)
+                .collect();
+            let rank = |id: &u64| {
+                s.workspaces
+                    .get(id)
+                    .and_then(|w| self.space_order.iter().position(|r| *r == w.root))
+                    .unwrap_or(usize::MAX)
+            };
+            ids.sort_by_key(|id| (rank(id), *id));
+            ids
+        })
+    }
+
+    /// Alt+↑/↓: the previous or next space.
+    fn step_space(&mut self, delta: isize) {
+        let spaces = self.ordered_spaces(false);
+        if spaces.is_empty() {
+            return;
+        }
+        let cur = self.shown_space.or_else(|| self.current_space());
+        let i = cur.and_then(|c| spaces.iter().position(|&x| x == c)).map_or(0, |i| {
+            (i as isize + delta).rem_euclid(spaces.len() as isize) as usize
+        });
+        self.switch_space(spaces[i]);
+    }
+
+    /// Alt+←/→: the previous or next tab in this space.
+    fn step_tab(&mut self, delta: isize) {
+        let tabs = self.visible_tabs();
+        if tabs.is_empty() {
+            return;
+        }
+        let i = tabs.iter().position(|&t| t == self.active_tab).map_or(0, |i| {
+            (i as isize + delta).rem_euclid(tabs.len() as isize) as usize
+        });
+        self.select_tab(tabs[i]);
+        self.request_redraw();
+    }
+
+    /// Moves a space up (-1) or down the sidebar; saved where Hive keeps
+    /// its order, so both show spaces the same way.
+    fn move_space(&mut self, id: u64, delta: isize) {
+        let shown = self.ordered_spaces(false);
+        let Some(i) = shown.iter().position(|&x| x == id) else { return };
+        let j = i as isize + delta;
+        if j < 0 || j as usize >= shown.len() {
+            return;
+        }
+        let target = shown[j as usize];
+        let mut order = self.ordered_spaces(true);
+        let (Some(from), Some(to)) = (
+            order.iter().position(|&x| x == id),
+            order.iter().position(|&x| x == target),
+        ) else {
+            return;
+        };
+        order.remove(from);
+        order.insert(to, id);
+        let Some(h) = self.hive.as_ref() else { return };
+        self.space_order = h.with_state(|s| {
+            order.iter().filter_map(|w| s.workspaces.get(w).map(|i| i.root.clone())).collect()
+        });
+        save_space_order(&self.space_order);
+        self.request_redraw();
+    }
+
+    /// Spaces follow you: when the active tab's session `cd`s into another
+    /// space, the sidebar and tab bar follow it there.
+    fn follow_hive_space(&mut self) {
+        let Some(tab) = self.tabs.get(self.active_tab) else { return };
+        let now = (tab.id, self.tab_space(self.active_tab));
+        if let Some((tab_id, was)) = self.last_tab_space {
+            if tab_id == now.0 && was != now.1 && now.1.is_some() {
+                self.shown_space = now.1;
+            }
+        }
+        self.last_tab_space = Some(now);
+    }
+
+    /// Like Hive: warns when the focused agent shares its directory with
+    /// another running agent (not isolated by a worktree).
+    fn warn_shared_dir(&mut self) {
+        let focused = self.hive_session_of(self.focused_pane());
+        if focused == self.last_focus_session {
+            return;
+        }
+        self.last_focus_session = focused;
+        let (Some(id), Some(h)) = (focused, self.hive.as_ref()) else { return };
+        let shared: Vec<u64> = h.with_state(|s| {
+            let agent = |i: &&hive_protocol::SessionInfo| i.state.is_alive() && crate::hivemind::is_agent(i);
+            let Some(me) = s.sessions.get(&id).filter(agent) else { return Vec::new() };
+            s.sessions
+                .values()
+                .filter(agent)
+                .filter(|o| o.id != id && o.cwd == me.cwd)
+                .map(|o| o.id)
+                .collect()
+        });
+        if !shared.is_empty() {
+            let ids: Vec<String> = shared.iter().map(|i| format!("#{i}")).collect();
+            self.show_toast(format!(
+                "Same directory as {}: agents may overwrite each other. \"New worktree terminal\" gives one its own",
+                ids.join(", ")
+            ));
+        }
+    }
+
+    fn show_help(&mut self) {
+        let keys: &[(&str, &str)] = &[
+            ("Ctrl+Shift+H", "Hivemind on/off"),
+            ("Ctrl+Shift+P", "Command palette: every action, including all of Hive's"),
+            ("Alt+↑ / Alt+↓", "Previous / next space"),
+            ("Alt+← / Alt+→", "Previous / next tab"),
+            ("Alt+1…9", "Tab by number"),
+            ("Ctrl+Shift+A", "Take control of a session another window controls"),
+            ("Ctrl+Shift+T", "New tab"),
+            ("Right-click a space", "Open, new terminal, rename, move, close"),
+            ("Right-click an agent", "Open, rename, split, terminate"),
+            ("Right-click a tab", "Rename, split (with…), close"),
+            ("+ new", "A terminal in a new space of its own"),
+            ("Palette: New terminal with…", "Pick an agent for a new tab or split"),
+            ("Palette: Search sessions", "Every session in every space"),
+            ("Palette: Restore ended sessions", "Relaunch agents that died with an old hived"),
+            ("Palette: Layout / Run task / Notes", "Hive's layouts, project tasks and notes vault"),
+            ("Palette: Review / PR checks / Usage", "Hive's tool panes beside your agents"),
+        ];
+        self.pick = keys.iter().map(|_| Pick::Nothing).collect();
+        self.palette
+            .open_pick(keys.iter().map(|(k, d)| (k.to_string(), d.to_string())).collect());
+    }
+
+    fn run_pick(&mut self, pick: Pick) {
+        match pick {
+            Pick::Nothing => {}
+            Pick::Session(id) => self.open_hive_session(id),
+            Pick::Layout(name) => self.apply_layout(&name),
+            Pick::Agent { agent, place, worktree } => {
+                let mut l = Launch::agent(&agent);
+                l.cwd = self.focused_cwd();
+                l.workspace = self.current_space();
+                l.worktree = worktree;
+                self.launch_in(l, place);
+            }
+            Pick::Task { argv, title, dir } => {
+                let place = place_of(self.hive_config().integrations.tasks.open_in);
+                self.open_tool("task", argv, format!("task · {title}"), Some(dir), place);
+            }
+        }
+        self.request_redraw();
+    }
+
+    fn open_hive_board(&mut self) {
+        let hive = std::env::var_os("PATH")
+            .and_then(|p| std::env::split_paths(&p).map(|d| d.join("hive")).find(|f| f.is_file()));
+        let Some(hive) = hive else {
+            return self.show_toast("Hive isn't installed: the board needs the `hive` command");
+        };
+        let label = format!("board · {}", self.space_label());
+        let cwd = self.space_root().or_else(|| self.focused_cwd());
+        self.open_tool("board", vec![hive.display().to_string(), "board".into()], label, cwd, Place::Right);
     }
 
     /// Notes agents that finish a turn unseen (✓), and clears it when seen.
@@ -542,6 +1079,7 @@ impl App {
                 .filter_map(|i| i.presence.as_ref().map(|p| (i.id, p.status)))
                 .collect()
         });
+        let mut notify: Vec<(u64, &'static str)> = Vec::new();
         for (id, st) in &now {
             let was = self.hive_last_status.get(id).copied();
             if was == Some(hive_protocol::AgentStatus::Working)
@@ -549,10 +1087,52 @@ impl App {
                 && !seen.contains(id)
             {
                 self.hive_done.insert(*id);
+                notify.push((*id, "finished"));
             }
+            if was.is_some()
+                && was != Some(hive_protocol::AgentStatus::Blocked)
+                && *st == hive_protocol::AgentStatus::Blocked
+                && !seen.contains(id)
+            {
+                notify.push((*id, "needs you"));
+            }
+        }
+        if !notify.is_empty() {
+            self.desktop_notify(&h, &notify);
         }
         self.hive_done.retain(|id| now.contains_key(id) && !seen.contains(id));
         self.hive_last_status = now;
+    }
+
+    /// Hive's desktop notifications (`[integrations.desktop_notify]`): an
+    /// agent you aren't viewing finished or needs input.
+    fn desktop_notify(&self, h: &HiveLink, events: &[(u64, &'static str)]) {
+        let cfg = self.hive_config();
+        let n = &cfg.integrations.desktop_notify;
+        if !n.enabled || n.command.is_empty() {
+            return;
+        }
+        for (id, what) in events {
+            let (title, body) = h
+                .with_state(|s| {
+                    s.sessions.get(id).map(|i| {
+                        let space = s.workspaces.get(&i.workspace).map(|w| w.name.clone()).unwrap_or_default();
+                        (
+                            format!("{} {what}", crate::hivemind::session_name(i)),
+                            format!("#{id} {space} ({})", i.branch.clone().unwrap_or_default()),
+                        )
+                    })
+                })
+                .unwrap_or_else(|| (format!("#{id} {what}"), String::new()));
+            let _ = std::process::Command::new(&n.command[0])
+                .args(&n.command[1..])
+                .arg(title)
+                .arg(body)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        }
     }
 
     fn hive_take_control(&mut self) {
@@ -1061,8 +1641,28 @@ impl App {
 
     fn run_menu_action(&mut self, action: MenuAction, event_loop: &ActiveEventLoop) {
         match action {
-            MenuAction::CloseTab(i) => self.close_tab(i, event_loop),
-            MenuAction::CloseOtherTabs(i) => self.close_other_tabs(i, event_loop),
+            MenuAction::CloseTab(id) => {
+                if let Some(i) = self.tab_index(id) {
+                    self.close_tab(i, event_loop);
+                }
+            }
+            MenuAction::CloseOtherTabs(id) => {
+                if let Some(i) = self.tab_index(id) {
+                    self.close_other_tabs(i, event_loop);
+                }
+            }
+            MenuAction::RenameTab(id) => {
+                let name = self
+                    .tab_index(id)
+                    .map(|i| self.tabs[i].title.clone())
+                    .unwrap_or_default();
+                self.palette.open_prompt(crate::palette::Prompt::RenameTab(id), name);
+            }
+            MenuAction::SplitWith(dir) => {
+                let place = if dir == SplitDir::Horizontal { Place::Right } else { Place::Down };
+                self.pick_new_with(place, false);
+            }
+            MenuAction::MoveSpace(id, delta) => self.move_space(id, delta),
             MenuAction::NewTab => self.new_tab(),
             MenuAction::SplitRight => self.split_focused(SplitDir::Horizontal),
             MenuAction::SplitDown => self.split_focused(SplitDir::Vertical),
@@ -1078,11 +1678,30 @@ impl App {
                 launch.workspace = Some(id);
                 self.new_tab_with(Some(launch));
             }
-            MenuAction::TerminateSession(id) => {
-                if let Some(h) = self.hive.as_ref() {
-                    h.kill(id);
-                    self.show_toast(format!("Hivemind: terminating session {id}"));
-                }
+            MenuAction::RenameSpace(id) => {
+                let name = self
+                    .hive
+                    .as_ref()
+                    .and_then(|h| h.with_state(|s| s.workspaces.get(&id).map(|w| w.name.clone())))
+                    .unwrap_or_default();
+                self.palette.open_prompt(crate::palette::Prompt::RenameSpace(id), name);
+            }
+            MenuAction::RenameSession(id) => {
+                let name = self
+                    .hive
+                    .as_ref()
+                    .and_then(|h| {
+                        h.with_state(|s| s.sessions.get(&id).map(crate::hivemind::session_name))
+                    })
+                    .unwrap_or_default();
+                self.palette.open_prompt(crate::palette::Prompt::RenameSession(id), name);
+            }
+            MenuAction::SplitSession(id, dir) => self.open_hive_session_in(id, Some(dir)),
+            MenuAction::TerminateAsk(id) => {
+                self.palette.open_prompt(crate::palette::Prompt::Terminate(id), String::new());
+            }
+            MenuAction::CloseSpace(id) => {
+                self.palette.open_prompt(crate::palette::Prompt::CloseSpace(id), String::new());
             }
         }
         self.request_redraw();
@@ -1100,13 +1719,19 @@ impl App {
                 .and_then(|p| self.shown_tabs.get(p).copied())
             {
                 self.select_tab(idx);
-                items.push(("Close tab", MenuAction::CloseTab(idx)));
-                if self.tabs.len() > 1 {
-                    items.push(("Close other tabs", MenuAction::CloseOtherTabs(idx)));
+                let id = self.tabs[idx].id;
+                items.push(("Rename", MenuAction::RenameTab(id)));
+                items.push(("Split right", MenuAction::SplitRight));
+                items.push(("Split below", MenuAction::SplitDown));
+                if self.hive_usable() {
+                    items.push(("Split right with…", MenuAction::SplitWith(SplitDir::Horizontal)));
+                    items.push(("Split below with…", MenuAction::SplitWith(SplitDir::Vertical)));
                 }
                 items.push(("New tab", MenuAction::NewTab));
-                items.push(("Split right", MenuAction::SplitRight));
-                items.push(("Split down", MenuAction::SplitDown));
+                items.push(("Close tab", MenuAction::CloseTab(id)));
+                if self.tabs.len() > 1 {
+                    items.push(("Close other tabs", MenuAction::CloseOtherTabs(id)));
+                }
             } else {
                 items.push(("New tab", MenuAction::NewTab));
             }
@@ -1119,11 +1744,18 @@ impl App {
             {
                 Some(SidebarHit::Session(id)) => {
                     items.push(("Open", MenuAction::OpenSession(id)));
-                    items.push(("Terminate (stops the agent)", MenuAction::TerminateSession(id)));
+                    items.push(("Rename", MenuAction::RenameSession(id)));
+                    items.push(("Split right", MenuAction::SplitSession(id, SplitDir::Horizontal)));
+                    items.push(("Split below", MenuAction::SplitSession(id, SplitDir::Vertical)));
+                    items.push(("Terminate…", MenuAction::TerminateAsk(id)));
                 }
                 Some(SidebarHit::Space(id)) => {
-                    items.push(("Open space", MenuAction::OpenSpace(id)));
+                    items.push(("Open", MenuAction::OpenSpace(id)));
                     items.push(("New terminal here", MenuAction::NewTerminalIn(id)));
+                    items.push(("Rename", MenuAction::RenameSpace(id)));
+                    items.push(("Move up", MenuAction::MoveSpace(id, -1)));
+                    items.push(("Move down", MenuAction::MoveSpace(id, 1)));
+                    items.push(("Close space…", MenuAction::CloseSpace(id)));
                 }
                 _ => {}
             }
@@ -1160,6 +1792,67 @@ impl App {
 
     fn execute_palette_action(&mut self, action: PaletteAction, event_loop: &ActiveEventLoop) {
         match action {
+            PaletteAction::PromptSubmit
+            | PaletteAction::PromptCancel
+            | PaletteAction::PromptPick(_) => {}
+            PaletteAction::HiveNewWith => self.pick_new_with(Place::Tab, false),
+            PaletteAction::HiveSplitRightWith => self.pick_new_with(Place::Right, false),
+            PaletteAction::HiveSplitDownWith => self.pick_new_with(Place::Down, false),
+            PaletteAction::HiveWorktreeTerminal => self.new_worktree_terminal(),
+            PaletteAction::HiveSearchSessions => self.search_sessions(),
+            PaletteAction::HiveRestore => self.restore_sessions(),
+            PaletteAction::HiveNextSpace => self.step_space(1),
+            PaletteAction::HivePrevSpace => self.step_space(-1),
+            PaletteAction::HiveMoveSpaceUp => {
+                if let Some(id) = self.shown_space.or_else(|| self.current_space()) {
+                    self.move_space(id, -1);
+                }
+            }
+            PaletteAction::HiveMoveSpaceDown => {
+                if let Some(id) = self.shown_space.or_else(|| self.current_space()) {
+                    self.move_space(id, 1);
+                }
+            }
+            PaletteAction::HiveSidebarTree => {
+                self.config.hive_sidebar_tree = !self.config.hive_sidebar_tree;
+                self.config.save();
+                self.show_toast(if self.config.hive_sidebar_tree {
+                    "Sidebar: agents under their spaces"
+                } else {
+                    "Sidebar: separate AGENTS list"
+                });
+            }
+            PaletteAction::HiveRenameTab => {
+                let id = self.tabs.get(self.active_tab).map(|t| t.id);
+                if let Some(id) = id {
+                    self.run_menu_action(MenuAction::RenameTab(id), event_loop);
+                }
+            }
+            PaletteAction::HiveRename => {
+                if let Some(sid) = self.hive_session_of(self.focused_pane()) {
+                    self.run_menu_action(MenuAction::RenameSession(sid), event_loop);
+                } else {
+                    self.show_toast("Not a Hive session");
+                }
+            }
+            PaletteAction::HiveRenameSpace => {
+                if let Some(id) = self.shown_space.or_else(|| self.current_space()) {
+                    self.run_menu_action(MenuAction::RenameSpace(id), event_loop);
+                }
+            }
+            PaletteAction::HiveCloseSpace => {
+                if let Some(id) = self.shown_space.or_else(|| self.current_space()) {
+                    self.run_menu_action(MenuAction::CloseSpace(id), event_loop);
+                }
+            }
+            PaletteAction::HiveRunTask => self.pick_task(),
+            PaletteAction::HiveLayout => self.pick_layout(),
+            PaletteAction::HiveNotes => self.open_notes(),
+            PaletteAction::HiveSettings => self.open_hive_settings(),
+            PaletteAction::HiveHelp => self.show_help(),
+            PaletteAction::HiveReview => self.open_review(false),
+            PaletteAction::HivePullRequest => self.open_review(true),
+            PaletteAction::HiveUsage => self.open_usage(),
             PaletteAction::NewTab => self.new_tab(),
             PaletteAction::NextTab => self.next_tab(),
             PaletteAction::ToggleOverview => {
@@ -1391,13 +2084,65 @@ impl App {
         }
     }
 
+    fn answer_prompt(&mut self, prompt: crate::palette::Prompt, typed: String) {
+        use crate::palette::Prompt;
+        if let Prompt::RenameTab(id) = prompt {
+            if let Some(i) = self.tab_index(id) {
+                let tab = &mut self.tabs[i];
+                tab.named = !typed.is_empty();
+                if !typed.is_empty() {
+                    tab.title = typed;
+                }
+            }
+            self.request_redraw();
+            return;
+        }
+        let Some(h) = self.hive.as_ref() else { return };
+        match prompt {
+            Prompt::RenameTab(_) | Prompt::Pick => {}
+            Prompt::RenameSpace(id) => {
+                if !typed.is_empty() {
+                    h.rename_space(id, typed);
+                }
+            }
+            Prompt::RenameSession(id) => h.rename_session(id, typed),
+            Prompt::Terminate(id) => {
+                h.kill(id);
+                self.show_toast(format!("Hivemind: terminating session {id}"));
+            }
+            Prompt::CloseSpace(id) => {
+                h.close_space(id);
+                if self.shown_space == Some(id) {
+                    self.shown_space = None;
+                }
+                self.show_toast("Hivemind: closing space".to_string());
+            }
+        }
+        self.request_redraw();
+    }
+
     fn handle_palette_key(&mut self, event: &winit::event::KeyEvent, event_loop: &ActiveEventLoop) {
         match &event.logical_key {
-            Key::Named(NamedKey::Escape) => self.palette.open = false,
+            Key::Named(NamedKey::Escape) => {
+                self.palette.open = false;
+                self.palette.prompt = None;
+            }
             Key::Named(NamedKey::ArrowUp) => self.palette.move_selection(-1),
             Key::Named(NamedKey::ArrowDown) => self.palette.move_selection(1),
             Key::Named(NamedKey::Enter) => {
-                if let Some(action) = self.palette.confirm() {
+                let prompt = self.palette.prompt.take();
+                let typed = self.palette.query.trim().to_string();
+                let action = self.palette.confirm();
+                if let Some(PaletteAction::PromptPick(i)) = action {
+                    let picks = std::mem::take(&mut self.pick);
+                    if let Some(p) = picks.into_iter().nth(i) {
+                        self.run_pick(p);
+                    }
+                } else if let Some(prompt) = prompt {
+                    if action == Some(PaletteAction::PromptSubmit) {
+                        self.answer_prompt(prompt, typed);
+                    }
+                } else if let Some(action) = action {
                     self.execute_palette_action(action, event_loop);
                 }
             }
@@ -1510,6 +2255,16 @@ impl App {
                     }
                     self.request_redraw();
                     return;
+                }
+                // Hive's keys: Alt+↑/↓ switch spaces, Alt+←/→ switch tabs.
+                if self.hivemind_open {
+                    match code {
+                        KeyCode::ArrowUp => return self.step_space(-1),
+                        KeyCode::ArrowDown => return self.step_space(1),
+                        KeyCode::ArrowLeft => return self.step_tab(-1),
+                        KeyCode::ArrowRight => return self.step_tab(1),
+                        _ => {}
+                    }
                 }
                 let dir = match code {
                     KeyCode::ArrowLeft => Some(FocusDir::Left),
@@ -1798,7 +2553,7 @@ impl ApplicationHandler<AppEvent> for App {
                     pane.title = title.clone();
                 }
                 for tab in &mut self.tabs {
-                    if tab.focused_pane == id {
+                    if tab.focused_pane == id && !tab.named {
                         tab.title = title.clone();
                     }
                 }
@@ -2425,6 +3180,25 @@ impl ApplicationHandler<AppEvent> for App {
                             self.relayout_active_tab();
                         }
                     }
+                    // The Omarchy theme follows Omarchy theme switches.
+                    if matches!(self.config.theme.to_lowercase().as_str(), "omarchy" | "system") {
+                        let mtime = crate::config::Theme::omarchy_colors_path()
+                            .and_then(|p| std::fs::metadata(p).ok())
+                            .and_then(|m| m.modified().ok());
+                        if mtime != self.omarchy_mtime {
+                            if self.omarchy_mtime.is_some() {
+                                // Mid-switch the file can be missing or half
+                                // written: keep the current colours then.
+                                if let Some(t) = crate::config::Theme::omarchy_colors_path()
+                                    .and_then(|p| std::fs::read_to_string(p).ok())
+                                    .and_then(|raw| crate::config::Theme::from_omarchy_colors(&raw))
+                                {
+                                    self.theme = t;
+                                }
+                            }
+                            self.omarchy_mtime = mtime;
+                        }
+                    }
                 }
 
                 self.keystroke_pulse = (self.keystroke_pulse - dt * 4.5).max(0.0);
@@ -2446,6 +3220,8 @@ impl ApplicationHandler<AppEvent> for App {
                 let focused = self.focused_pane();
                 if self.hivemind_open {
                     self.track_hive_done();
+                    self.follow_hive_space();
+                    self.warn_shared_dir();
                 }
                 let current_space = if self.hivemind_open { self.current_space() } else { None };
                 let shown_tabs = self.visible_tabs();
@@ -2704,6 +3480,7 @@ impl ApplicationHandler<AppEvent> for App {
                     .unwrap_or_default();
                 let chosen_space = self.shown_space.or(current_space);
                 let hive_done = &self.hive_done;
+                let space_order = &self.space_order;
                 let (hive_error, hive_spaces, hive_agents, hive_status) =
                     match (self.hivemind_open, self.hive.as_ref()) {
                         (true, Some(h)) => h.with_state(|st| {
@@ -2721,7 +3498,8 @@ impl ApplicationHandler<AppEvent> for App {
                                 hive_done,
                                 chosen_space,
                             );
-                            let agents = build_agent_rows(&st.workspaces, &st.sessions, hive_done, |id| {
+                            let mut spaces = spaces;
+                            let mut agents = build_agent_rows(&st.workspaces, &st.sessions, hive_done, |id| {
                                 if Some(id) == focused_session {
                                     Shown::Focused
                                 } else if active_sessions.contains(&id) {
@@ -2730,6 +3508,7 @@ impl ApplicationHandler<AppEvent> for App {
                                     Shown::No
                                 }
                             });
+                            crate::hivemind::apply_space_order(&st.workspaces, space_order, &mut spaces, &mut agents);
                             // "#7 claude · steezy · main · working · 18 active"
                             let alive = st.sessions.values().filter(|i| i.state.is_alive()).count();
                             let mut status = String::new();
@@ -2760,6 +3539,7 @@ impl ApplicationHandler<AppEvent> for App {
                         agents: &hive_agents,
                         local: &hivemind_agents,
                         status_line: &hive_status,
+                        tree: self.config.hive_sidebar_tree,
                     })
                 } else {
                     None
@@ -3167,5 +3947,50 @@ mod tests {
             &vars,
         );
         assert_eq!(out, "prod @ /home/jrh89\n");
+    }
+}
+
+/// Where a new session goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Tab,
+    Right,
+    Down,
+}
+
+fn place_of(open_in: hive_core::config::OpenIn) -> Place {
+    match open_in {
+        hive_core::config::OpenIn::Tab => Place::Tab,
+        hive_core::config::OpenIn::Split => Place::Right,
+    }
+}
+
+/// What an entry of a palette pick list stands for.
+enum Pick {
+    Nothing,
+    Session(u64),
+    Layout(String),
+    Agent { agent: String, place: Place, worktree: bool },
+    Task { argv: Vec<String>, title: String, dir: PathBuf },
+}
+
+fn space_order_file() -> PathBuf {
+    hive_core::paths::Paths::resolve().state_dir.join("space-order")
+}
+
+/// Hive's saved space order: one space root per line.
+fn load_space_order() -> Vec<String> {
+    std::fs::read_to_string(space_order_file())
+        .map(|t| t.lines().filter(|l| !l.is_empty()).map(String::from).collect())
+        .unwrap_or_default()
+}
+
+fn save_space_order(roots: &[String]) {
+    let path = space_order_file();
+    let mut text = roots.join("\n");
+    text.push('\n');
+    let tmp = path.with_extension("tmp");
+    if let Err(e) = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &path)) {
+        log::warn!("couldn't save the space order to {}: {e}", path.display());
     }
 }

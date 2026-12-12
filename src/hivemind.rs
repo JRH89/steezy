@@ -181,7 +181,7 @@ pub fn session_dot(info: &SessionInfo, done: &HashSet<SessionId>) -> (&'static s
     }
     match &info.state {
         SessionState::Starting | SessionState::Running => ("●", Tone::Muted),
-        SessionState::Exited { .. } if crate::hive_link::removed_on_exit(&info.state) => {
+        SessionState::Exited { .. } if crate::hive_link::removed_on_exit(info) => {
             ("○", Tone::Muted)
         }
         _ => ("✕", Tone::Failed),
@@ -237,6 +237,8 @@ pub enum Shown {
 #[derive(Debug, Clone)]
 pub struct AgentRow {
     pub id: SessionId,
+    /// The space it's in.
+    pub space: WorkspaceId,
     pub title: String,
     pub detail: String,
     pub worktree: bool,
@@ -310,6 +312,27 @@ pub fn build_space_rows(
         .collect()
 }
 
+/// Sorts SPACES and AGENTS into Hive's saved space order (space roots,
+/// from Hive's `space-order` file); unlisted spaces follow by id.
+pub fn apply_space_order(
+    workspaces: &BTreeMap<WorkspaceId, WorkspaceInfo>,
+    order: &[String],
+    spaces: &mut [SpaceRow],
+    agents: &mut [AgentRow],
+) {
+    let rank = |w: WorkspaceId| {
+        workspaces
+            .get(&w)
+            .and_then(|i| order.iter().position(|r| *r == i.root))
+            .unwrap_or(usize::MAX)
+    };
+    spaces.sort_by_key(|s| (rank(s.id), s.id));
+    agents.sort_by_key(|a| (rank(a.space), a.space, a.id));
+    for (i, a) in agents.iter_mut().enumerate() {
+        a.number = i + 1;
+    }
+}
+
 /// AGENTS: every space's agents, grouped by space in SPACES order.
 pub fn build_agent_rows(
     workspaces: &BTreeMap<WorkspaceId, WorkspaceInfo>,
@@ -344,6 +367,7 @@ pub fn build_agent_rows(
             let (dot, tone) = session_dot(s, done);
             AgentRow {
                 id: s.id,
+                space: s.workspace,
                 title: if space.is_empty() { name } else { space },
                 detail: detail.join(" · "),
                 worktree: s.worktree.is_some(),
@@ -414,6 +438,54 @@ mod tests {
             ws.insert(id, WorkspaceInfo { id, name: name.into(), root: root.into(), is_repo: true });
         }
         ws
+    }
+
+    #[test]
+    fn space_order_follows_hives_file() {
+        let ws = spaces();
+        let mut sessions = BTreeMap::new();
+        for (id, w) in [(1, 1), (2, 3), (3, 2)] {
+            sessions.insert(id, claude(info(id, w), HiveAgentStatus::Idle));
+        }
+        let none = HashSet::new();
+        let mut rows = build_space_rows(&ws, &sessions, &HashMap::new(), &none, None);
+        let mut agents = build_agent_rows(&ws, &sessions, &none, |_| Shown::No);
+        let order = vec!["/other".to_string(), "/r".to_string()];
+        apply_space_order(&ws, &order, &mut rows, &mut agents);
+        let ids: Vec<WorkspaceId> = rows.iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec![3, 1, 2], "listed roots first, the rest by id");
+        let a: Vec<(WorkspaceId, usize)> = agents.iter().map(|a| (a.space, a.number)).collect();
+        assert_eq!(a, vec![(3, 1), (1, 2), (2, 3)], "agents follow and are renumbered");
+    }
+
+    #[test]
+    fn hive_tools_are_kept_after_a_clean_exit() {
+        let mut s = info(1, 1);
+        s.state = SessionState::Exited { code: Some(0), signal: None };
+        assert!(crate::hive_link::removed_on_exit(&s));
+        for kept in ["checks", "task", "usage", "layout"] {
+            s.agent = kept.into();
+            assert!(!crate::hive_link::removed_on_exit(&s), "{kept} stays");
+        }
+    }
+
+    #[test]
+    fn relaunch_resumes_the_agent() {
+        let ws = spaces();
+        let cfg = hive_core::config::Config::default();
+        let size = hive_protocol::TermSize::DEFAULT;
+        // claude typed into a shell: rerun through that shell, resuming.
+        let mut s = claude(info(5, 1), HiveAgentStatus::Idle);
+        s.agent = "shell".into();
+        s.command = vec!["/bin/bash".into()];
+        s.state = SessionState::Lost;
+        let req = crate::hive_link::relaunch_request(&s, &cfg, &ws, size);
+        assert_eq!(req.command[0], "/bin/bash");
+        assert_eq!(req.command[1], "-c");
+        assert!(req.command[2].starts_with("exec claude"), "{:?}", req.command);
+        assert!(req.command[2].contains("--continue"), "{:?}", req.command);
+        assert_eq!(req.workspace, Some(1));
+        assert_eq!(req.cwd, "/r");
     }
 
     #[test]

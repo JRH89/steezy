@@ -16,6 +16,7 @@ glyphon = "0.8"
 hive-core = { git = "https://github.com/JRH89/hive", tag = "v0.6.2" }
 hive-protocol = { git = "https://github.com/JRH89/hive", tag = "v0.6.2" }
 hive-workspace = { git = "https://github.com/JRH89/hive", tag = "v0.6.2" }
+hive-agents = { git = "https://github.com/JRH89/hive", tag = "v0.6.2" }
 image = { version = "0.25", default-features = false, features = ["png"] }
 log = "0.4"
 polling = "3"

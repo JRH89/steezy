@@ -2506,6 +2506,7 @@ dependencies = [
  "dirs 6.0.0",
  "env_logger",
  "glyphon",
+ "hive-agents",
  "hive-core",
  "hive-protocol",
  "hive-workspace",

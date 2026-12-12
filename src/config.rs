@@ -23,6 +23,7 @@ pub enum ShaderPreset {
     Blacklight,
     Circus,
     ChromaSplit,
+    #[serde(alias = "hivemind")]
     Honeycomb,
     Screensaver,
     Custom,
@@ -70,7 +71,7 @@ impl ShaderPreset {
             ShaderPreset::Blacklight => "Blacklight",
             ShaderPreset::Circus => "Circus",
             ShaderPreset::ChromaSplit => "Chroma Split",
-            ShaderPreset::Honeycomb => "Honeycomb",
+            ShaderPreset::Honeycomb => "Hivemind",
             ShaderPreset::Screensaver => "Kaleidoscope",
             ShaderPreset::Custom => "Custom WGSL",
         }
@@ -336,43 +337,118 @@ impl Theme {
         }
     }
 
-    /// Honey gold on warm near-black: the Hivemind look.
+    /// The welcome splash's look: deep teal with cyan, honey and amber.
     pub fn hivemind() -> Self {
         Self {
             name: "Hivemind".into(),
-            background: Rgba::from_u8(18, 14, 8, 246),
-            foreground: Rgba::from_u8(245, 232, 205, 255),
-            cursor: Rgba::from_u8(255, 196, 46, 255),
-            selection: Rgba::from_u8(120, 84, 24, 140),
+            background: Rgba::from_u8(22, 40, 42, 246),
+            foreground: Rgba::from_u8(232, 238, 236, 255),
+            cursor: Rgba::from_u8(92, 238, 255, 255),
+            selection: Rgba::from_u8(70, 110, 112, 150),
             accent: Rgba::from_u8(255, 196, 46, 255),
-            border_active: Rgba::from_u8(255, 176, 40, 210),
-            border_inactive: Rgba::from_u8(70, 54, 30, 180),
+            border_active: Rgba::from_u8(92, 220, 220, 200),
+            border_inactive: Rgba::from_u8(52, 82, 84, 180),
             block_running: Rgba::from_u8(255, 196, 46, 220),
-            block_success: Rgba::from_u8(170, 220, 90, 210),
-            block_error: Rgba::from_u8(255, 92, 60, 230),
+            block_success: Rgba::from_u8(140, 230, 175, 210),
+            block_error: Rgba::from_u8(255, 132, 24, 230),
             ansi: [
-                Rgba::from_u8(30, 24, 14, 255),
-                Rgba::from_u8(255, 92, 60, 255),
-                Rgba::from_u8(170, 220, 90, 255),
+                Rgba::from_u8(30, 52, 54, 255),
+                Rgba::from_u8(255, 120, 70, 255),
+                Rgba::from_u8(140, 230, 175, 255),
                 Rgba::from_u8(255, 196, 46, 255),
-                Rgba::from_u8(120, 170, 230, 255),
-                Rgba::from_u8(220, 140, 200, 255),
-                Rgba::from_u8(110, 215, 200, 255),
-                Rgba::from_u8(235, 222, 195, 255),
-                Rgba::from_u8(120, 100, 70, 255),
-                Rgba::from_u8(255, 130, 100, 255),
-                Rgba::from_u8(200, 240, 130, 255),
-                Rgba::from_u8(255, 220, 120, 255),
-                Rgba::from_u8(160, 200, 250, 255),
-                Rgba::from_u8(240, 175, 225, 255),
-                Rgba::from_u8(150, 240, 225, 255),
-                Rgba::from_u8(255, 248, 230, 255),
+                Rgba::from_u8(92, 200, 255, 255),
+                Rgba::from_u8(220, 160, 120, 255),
+                Rgba::from_u8(92, 238, 255, 255),
+                Rgba::from_u8(222, 232, 230, 255),
+                Rgba::from_u8(96, 120, 130, 255),
+                Rgba::from_u8(255, 152, 100, 255),
+                Rgba::from_u8(170, 245, 200, 255),
+                Rgba::from_u8(255, 220, 110, 255),
+                Rgba::from_u8(140, 220, 255, 255),
+                Rgba::from_u8(240, 190, 150, 255),
+                Rgba::from_u8(150, 245, 255, 255),
+                Rgba::from_u8(245, 250, 248, 255),
             ],
         }
     }
 
+    /// Where Omarchy keeps the current theme's palette.
+    pub fn omarchy_colors_path() -> Option<PathBuf> {
+        dirs::state_dir()
+            .or_else(|| dirs::home_dir().map(|h| h.join(".local").join("state")))
+            .map(|d| d.join("omarchy").join("current").join("theme").join("colors.toml"))
+    }
+
+    /// Matches the current Omarchy theme, read from its `colors.toml`.
+    /// Falls back to Steezy Dark when there is no Omarchy theme.
+    pub fn omarchy() -> Self {
+        Self::omarchy_colors_path()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|raw| Self::from_omarchy_colors(&raw))
+            .unwrap_or_else(Self::steezy_dark)
+    }
+
+    /// Builds a theme from an Omarchy `colors.toml` (Omarchy v4 format).
+    pub fn from_omarchy_colors(raw: &str) -> Option<Self> {
+        let table: toml::Table = toml::from_str(raw).ok()?;
+        let hex = |key: &str| -> Option<Rgba> {
+            let s = table.get(key)?.as_str()?.trim().trim_start_matches('#');
+            if s.len() < 6 || !s.is_ascii() {
+                return None;
+            }
+            let n = |i: usize| u8::from_str_radix(&s[i..i + 2], 16).ok();
+            Some(Rgba::from_u8(n(0)?, n(2)?, n(4)?, 255))
+        };
+        let pick = |keys: &[&str], fallback: Rgba| {
+            keys.iter().find_map(|k| hex(k)).unwrap_or(fallback)
+        };
+        let alpha = |c: Rgba, a: u8| Rgba { a: a as f32 / 255.0, ..c };
+        let background = hex("background")?;
+        let foreground = hex("foreground")?;
+        let accent = pick(&["accent", "blue"], foreground);
+        let muted = pick(&["muted", "dark_foreground"], foreground);
+        let red = pick(&["red"], accent);
+        let green = pick(&["green"], accent);
+        let yellow = pick(&["yellow"], accent);
+        let blue = pick(&["blue"], accent);
+        let magenta = pick(&["magenta"], accent);
+        let cyan = pick(&["cyan"], accent);
+        Some(Self {
+            name: "Omarchy".into(),
+            background: alpha(background, 246),
+            foreground,
+            cursor: pick(&["cursor", "accent"], accent),
+            selection: alpha(pick(&["selection", "lighter_background"], muted), 160),
+            accent,
+            border_active: alpha(accent, 200),
+            border_inactive: alpha(muted, 175),
+            block_running: alpha(accent, 220),
+            block_success: alpha(green, 210),
+            block_error: alpha(red, 230),
+            ansi: [
+                pick(&["lighter_background", "dark_background"], background),
+                red,
+                green,
+                yellow,
+                blue,
+                magenta,
+                cyan,
+                foreground,
+                muted,
+                pick(&["bright_red"], red),
+                pick(&["bright_green"], green),
+                pick(&["bright_yellow"], yellow),
+                pick(&["bright_blue"], blue),
+                pick(&["bright_magenta"], magenta),
+                pick(&["bright_cyan"], cyan),
+                pick(&["bright_foreground", "light_foreground"], foreground),
+            ],
+        })
+    }
+
     pub fn by_name(name: &str) -> Self {
         match name.to_lowercase().as_str() {
+            "omarchy" | "system" => Self::omarchy(),
             "hivemind" | "hive" | "honey" => Self::hivemind(),
             "steezy vice" | "steezy_vice" | "vice" => Self::steezy_vice(),
             "tokyo night" | "tokyo_night" | "tokyonight" => Self::tokyo_night(),
@@ -402,6 +478,8 @@ pub struct Config {
     pub shell: Option<String>,
     /// Start with Hivemind on: terminals run in Hive's daemon.
     pub hivemind: bool,
+    /// Hivemind sidebar lists agents under their spaces (Hive's tree view).
+    pub hive_sidebar_tree: bool,
 }
 
 impl Default for Config {
@@ -422,6 +500,7 @@ impl Default for Config {
             scrollback_lines: 10_000,
             shell: None,
             hivemind: false,
+            hive_sidebar_tree: false,
         }
     }
 }
@@ -504,6 +583,14 @@ mod tests {
         assert_eq!(Theme::by_name("gruvbox").name, "Gruvbox Dark");
         assert_eq!(Theme::by_name("unknown").name, "Steezy Dark");
         assert_eq!(Theme::by_name("hivemind").name, "Hivemind");
+        let om = Theme::from_omarchy_colors(
+            "mode = \"dark\"\naccent = \"#7aa2f7\"\nmuted = \"#414868\"\nbackground = \"#1a1b26\"\nforeground = \"#a9b1d6\"\nred = \"#f7768e\"\n",
+        )
+        .expect("parses omarchy colors");
+        assert_eq!(om.name, "Omarchy");
+        assert_eq!(om.accent, Rgba::from_u8(0x7a, 0xa2, 0xf7, 255));
+        assert_eq!(om.ansi[1], Rgba::from_u8(0xf7, 0x76, 0x8e, 255));
+        assert!(Theme::from_omarchy_colors("nope = 1").is_none());
     }
 
     #[test]

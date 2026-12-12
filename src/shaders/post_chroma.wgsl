@@ -60,17 +60,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     // Size in pixels: a calm base, breathing, plus keystroke / error kicks.
     let breathe = 0.5 + 0.5 * sin(u.time * 1.3);
-    var amount = 1.4 + 0.8 * breathe + 3.0 * edge
-        + 5.0 * u.keystroke_pulse
-        + 14.0 * u.error_pulse
-        + 3.0 * u.fx_pulse;
+    var amount = 0.6 + 0.3 * breathe + 1.0 * edge
+        + 1.2 * u.keystroke_pulse
+        + 5.0 * u.error_pulse
+        + 1.0 * u.fx_pulse;
 
     // Occasional horizontal "tracking" tear in a thin band, like a bad signal.
     let t_step = floor(u.time * 8.0);
     let band = floor(in.uv.y * 40.0);
-    let tear = step(0.985 - 0.1 * u.error_pulse, hash11(band + t_step * 13.7));
-    amount = amount + 6.0 * tear;
-    let tear_shift = (hash11(band * 2.3 + t_step) - 0.5) * 0.01 * tear;
+    let tear = step(0.997 - 0.05 * u.error_pulse, hash11(band + t_step * 13.7));
+    amount = amount + 1.5 * tear;
+    let tear_shift = (hash11(band * 2.3 + t_step) - 0.5) * 0.003 * tear;
 
     let uv = vec2<f32>(in.uv.x + tear_shift, in.uv.y);
     let off = dir * amount * px;

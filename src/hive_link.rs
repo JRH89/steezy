@@ -104,6 +104,15 @@ pub struct Launch {
     pub new_space: bool,
     /// Typed into the session once it starts, e.g. `hive board\r`.
     pub input: Option<String>,
+    /// Run this argv instead of the agent's command (Hive's tool panes:
+    /// review, checks, tasks, usage, notes, layouts).
+    pub run: Option<Vec<String>>,
+    /// Session label; `None` uses the agent's or command's name.
+    pub label: Option<String>,
+    /// A ready request (restoring an ended session); overrides the rest.
+    pub request: Option<Box<CreateSession>>,
+    /// An ended session this one replaces: removed once this one starts.
+    pub replaces: Option<SessionId>,
 }
 
 impl Launch {
@@ -115,7 +124,99 @@ impl Launch {
             workspace: None,
             new_space: false,
             input: None,
+            run: None,
+            label: None,
+            request: None,
+            replaces: None,
         }
+    }
+
+    /// A Hive tool pane: `argv` run as agent `agent` (e.g. "review").
+    pub fn tool(agent: &str, argv: Vec<String>, label: String) -> Launch {
+        let mut l = Launch::agent(agent);
+        l.run = Some(argv);
+        l.label = Some(label);
+        l
+    }
+}
+
+/// Agents the Hive TUI keeps after a clean exit, so their output can be read.
+const KEPT_AGENTS: [&str; 4] = ["checks", "task", "usage", "layout"];
+
+/// The request that starts an ended session again, like Hive's "Restore":
+/// same command, place and label; the agent resumes its conversation where
+/// it can (`claude --continue`, `codex resume --last`).
+pub fn relaunch_request(
+    info: &SessionInfo,
+    config: &hive_core::config::Config,
+    workspaces: &BTreeMap<WorkspaceId, WorkspaceInfo>,
+    size: HiveSize,
+) -> CreateSession {
+    let mut env: Vec<(String, String)> = std::env::vars().collect();
+    if let Some(def) = config.agent(&info.agent) {
+        env.retain(|(k, _)| !def.env.contains_key(k));
+        env.extend(def.env);
+    }
+    env.retain(|(k, _)| k != "STEEZY_PANE");
+    let running = info
+        .presence
+        .as_ref()
+        .and_then(|p| hive_agents::catalog::by_id(&p.agent));
+    let resume = running
+        .and_then(|k| hive_agents::catalog::resume_args(k.id))
+        .unwrap_or(&[]);
+    let mut command = info.command.clone();
+    match running {
+        Some(k) if k.id == info.agent => {
+            if !resume.iter().all(|a| command.contains(&a.to_string())) {
+                command.extend(resume.iter().map(|a| a.to_string()));
+            }
+        }
+        Some(k) if is_posix_shell(&info.command) => {
+            let mut argv: Vec<String> = match config.agent(k.id) {
+                Some(def) => std::iter::once(def.command).chain(def.args).collect(),
+                None => vec![k.command.to_string()],
+            };
+            argv.extend(resume.iter().map(|a| a.to_string()));
+            let line: Vec<String> = argv.iter().map(|a| sh_quote(a)).collect();
+            command = vec![info.command[0].clone(), "-c".into(), format!("exec {}", line.join(" "))];
+        }
+        _ => {}
+    }
+    CreateSession {
+        agent: info.agent.clone(),
+        label: info.label.clone(),
+        command,
+        cwd: info.cwd.clone(),
+        env,
+        size,
+        workspace: Some(info.workspace).filter(|w| workspaces.contains_key(w)),
+        worktree: None,
+        new_space: false,
+        parent_session: info.parent_session,
+        role: info.role.clone(),
+        task_id: info.task_id.clone(),
+    }
+}
+
+fn is_posix_shell(command: &[String]) -> bool {
+    let Some(first) = command.first() else {
+        return false;
+    };
+    let name = std::path::Path::new(first)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let alone = command.len() == 1 || (command.len() == 3 && command[1] == "-c");
+    alone && matches!(name, "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash")
+}
+
+fn sh_quote(word: &str) -> String {
+    let safe = |c: char| c.is_ascii_alphanumeric() || "-_./=:@%+,".contains(c);
+    if !word.is_empty() && word.chars().all(safe) {
+        word.to_string()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
     }
 }
 
@@ -148,8 +249,11 @@ fn new_term(size: TermSize, scrollback: usize, listener: EventProxy) -> Term<Eve
 
 /// Whether Hive removes a session when it ends: a clean quit (exit 0, or
 /// Ctrl+C). A failure stays so its last screen can be read.
-pub fn removed_on_exit(state: &SessionState) -> bool {
-    match state {
+pub fn removed_on_exit(info: &SessionInfo) -> bool {
+    if KEPT_AGENTS.contains(&info.agent.as_str()) {
+        return false;
+    }
+    match &info.state {
         SessionState::Exited { code, signal } => {
             matches!(code, Some(0 | 130)) || signal.as_deref() == Some("Interrupt")
         }
@@ -423,6 +527,32 @@ impl HiveLink {
         self.send(ClientMessage::KillSession(session));
     }
 
+    pub fn rename_session(&self, session: SessionId, label: String) {
+        self.send(ClientMessage::RenameSession { session, label });
+    }
+
+    pub fn rename_space(&self, workspace: WorkspaceId, name: String) {
+        self.send(ClientMessage::RenameWorkspace { workspace, name });
+    }
+
+    /// Like Hive's "Close space": ends every session in it; with none
+    /// left, hived forgets the space.
+    pub fn close_space(&self, workspace: WorkspaceId) {
+        let ids: Vec<SessionId> = self.with_state(|s| {
+            s.sessions
+                .values()
+                .filter(|i| i.workspace == workspace)
+                .map(|i| i.id)
+                .collect()
+        });
+        if ids.is_empty() {
+            self.send(ClientMessage::RemoveWorkspace(workspace));
+        }
+        for id in ids {
+            self.kill(id);
+        }
+    }
+
     /// Input and resizes from one pane until the pane is dropped; then detaches.
     fn forward_pane_input(&self, pane: PaneId, rx: Receiver<PtyMsg>) {
         while let Ok(msg) = rx.recv() {
@@ -450,12 +580,16 @@ impl HiveLink {
                     };
                     if let Some(w) = s.waiting.get_mut(&pane) {
                         w.pane_size = size;
+                        w.term.lock().resize(size);
                     }
                     let mut send = None;
                     if let Some(id) = session {
                         if let Some(r) = s.routes.get_mut(&id) {
                             r.pane_size = size;
+                            // A watcher keeps the controller's size; only
+                            // Resized/Resync from hived change it.
                             if r.controller {
+                                r.term.lock().resize(size);
                                 send = Some(id);
                             }
                         }
@@ -525,21 +659,49 @@ async fn create_session(
         let _ = proxy.send_event(AppEvent::Hive(HiveEvent::CreateFailed(pane)));
     };
     let config = hive_core::config::Config::load(&paths.config_file).unwrap_or_default();
-    let mut req: CreateSession = match hive_core::launch::create_request(
-        &config,
-        &launch.agent,
-        None,
-        launch.cwd.clone(),
-        &[],
-        size,
-    ) {
+    let built = if let Some(req) = launch.request.clone() {
+        Ok(*req)
+    } else if let Some(argv) = launch.run.clone().filter(|a| !a.is_empty()) {
+        let def = hive_core::config::AgentDef {
+            command: argv[0].clone(),
+            args: argv[1..].to_vec(),
+            env: Default::default(),
+        };
+        hive_core::launch::request_for(
+            &def,
+            &launch.agent,
+            launch.label.clone(),
+            launch.cwd.clone(),
+            &[],
+            size,
+        )
+    } else {
+        hive_core::launch::create_request(
+            &config,
+            &launch.agent,
+            launch.label.clone(),
+            launch.cwd.clone(),
+            &[],
+            size,
+        )
+    };
+    let mut req: CreateSession = match built {
         Ok(r) => r,
         Err(e) => return fail(e.to_string()),
     };
-    req.workspace = launch.workspace;
-    req.new_space = launch.new_space;
-    if launch.worktree {
-        req.worktree = Some(NewWorktree { branch: None });
+    if launch.request.is_none() {
+        req.workspace = launch.workspace;
+        req.new_space = launch.new_space;
+        if launch.worktree {
+            // Worktrees need a git repo; elsewhere start in place, like the
+            // old shell snippet did.
+            let in_repo = std::path::Path::new(&req.cwd);
+            if hive_workspace::discover(in_repo).is_some() {
+                req.worktree = Some(NewWorktree { branch: None });
+            } else {
+                notice(proxy, "Hivemind: not a git repo, so no worktree: starting here instead");
+            }
+        }
     }
     req.env.retain(|(k, _)| k != "STEEZY_PANE");
     let mut client = match Client::connect(paths, CLIENT_NAME).await {
@@ -581,26 +743,30 @@ async fn create_session(
                         controller: false,
                     },
                 );
-                Some((size, input))
+                // Queued under the lock: keys typed now (which see the
+                // route) can't reach hived before Attach and this input.
+                let _ = tx.send(Cmd::Send(ClientMessage::Attach {
+                    session: info.id,
+                    size: hive_size(size),
+                    force: false,
+                }));
+                if !input.is_empty() {
+                    let _ = tx.send(Cmd::Send(ClientMessage::Input {
+                        session: info.id,
+                        data: input,
+                    }));
+                }
+                true
             }
             // The pane closed before the session came up; leave it in hived.
-            None => None,
+            None => false,
         }
     };
-    let _ = proxy.send_event(AppEvent::Hive(HiveEvent::Changed));
-    if let Some((size, input)) = attach {
-        let _ = tx.send(Cmd::Send(ClientMessage::Attach {
-            session: info.id,
-            size: hive_size(size),
-            force: false,
-        }));
-        if !input.is_empty() {
-            let _ = tx.send(Cmd::Send(ClientMessage::Input {
-                session: info.id,
-                data: input,
-            }));
-        }
+    let _ = attach;
+    if let Some(old) = launch.replaces {
+        let _ = tx.send(Cmd::Send(ClientMessage::KillSession(old)));
     }
+    let _ = proxy.send_event(AppEvent::Hive(HiveEvent::Changed));
 }
 
 /// Resets a route's emulator to `size` and replays `snapshot` into it.
@@ -729,7 +895,7 @@ fn on_message(
                     .get(&info.id)
                     .is_none_or(|old| old.state.is_alive());
             let id = info.id;
-            let remove = removed_on_exit(&info.state);
+            let remove = removed_on_exit(&info);
             s.view.sessions.insert(id, info);
             if ended {
                 if let Some(r) = s.routes.remove(&id) {

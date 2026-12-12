@@ -150,6 +150,8 @@ pub struct TerminalPane {
     pub user_vars: std::collections::HashMap<String, String>,
     pub size: TermSize,
     pub last_exit_code: Option<i32>,
+    /// A Hive session pane: its term is sized by the Hive link.
+    pub hive: bool,
 }
 
 impl TerminalPane {
@@ -335,6 +337,7 @@ impl TerminalPane {
             user_vars: std::collections::HashMap::new(),
             size,
             last_exit_code: None,
+            hive: false,
         })
     }
 
@@ -371,6 +374,7 @@ impl TerminalPane {
             user_vars: std::collections::HashMap::new(),
             size,
             last_exit_code: None,
+            hive: false,
         })
     }
 
@@ -398,6 +402,7 @@ impl TerminalPane {
             user_vars: std::collections::HashMap::new(),
             size,
             last_exit_code: None,
+            hive: true,
         })
     }
 
@@ -430,7 +435,10 @@ impl TerminalPane {
         };
         let _ = self.tx.send(PtyMsg::Resize(win_size));
         let _ = self.poller.notify();
-        self.term.lock().resize(self.size);
+        // Hive panes resize their own term (only when they control it).
+        if !self.hive {
+            self.term.lock().resize(self.size);
+        }
     }
 
     pub fn scroll_lines(&self, delta: i32) {

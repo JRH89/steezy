@@ -12,6 +12,8 @@ pub struct Tab {
     pub focused_pane: PaneId,
     pub zoomed_pane: Option<PaneId>,
     pub has_activity: bool,
+    /// Renamed by the user: terminal title changes no longer rename it.
+    pub named: bool,
 }
 
 impl Tab {
@@ -23,6 +25,7 @@ impl Tab {
             focused_pane: root_pane,
             zoomed_pane: None,
             has_activity: false,
+            named: false,
         }
     }
 
