@@ -108,6 +108,8 @@ pub struct App {
     hive_done: std::collections::HashSet<u64>,
     /// First row shown in the sidebar's SPACES / AGENTS lists.
     hive_space_scroll: usize,
+    /// Agent sessions whose tabs you closed: they don't reopen by themselves.
+    closed_sessions: std::collections::HashSet<u64>,
     hive_agent_scroll: usize,
     hive_last_status: HashMap<u64, hive_protocol::AgentStatus>,
     /// What each entry of an open palette pick list stands for.
@@ -218,6 +220,7 @@ impl App {
             shown_space: None,
             hive_done: std::collections::HashSet::new(),
             hive_space_scroll: 0,
+            closed_sessions: load_closed_sessions(),
             hive_agent_scroll: 0,
             hive_last_status: HashMap::new(),
             pick: Vec::new(),
@@ -495,6 +498,9 @@ impl App {
     /// Opens a Hive session: focuses it if already open, otherwise in a new
     /// tab, or beside the focused pane when `split` is given.
     fn open_hive_session_in(&mut self, session: u64, split: Option<SplitDir>) {
+        if self.closed_sessions.remove(&session) {
+            save_closed_sessions(&self.closed_sessions);
+        }
         let Some(link) = self.hive.clone() else {
             return;
         };
@@ -615,6 +621,7 @@ impl App {
                 .sessions
                 .values()
                 .filter(|i| i.workspace == id && i.state.is_alive())
+                .filter(|i| !self.closed_sessions.contains(&i.id))
                 .map(|i| i.id)
                 .collect();
             (ids, s.workspaces.get(&id).map(|w| PathBuf::from(&w.root)))
@@ -1931,8 +1938,23 @@ impl App {
         let mut ids = Vec::new();
         tab.split_tree.pane_ids(&mut ids);
         for id in ids {
-            self.close_pane(id, event_loop);
+            self.user_close_pane(id, event_loop);
         }
+    }
+
+    /// You closed a pane: a Hive shell under it ends; an agent keeps
+    /// running but won't reopen by itself (open it from AGENTS).
+    fn user_close_pane(&mut self, id: PaneId, event_loop: &ActiveEventLoop) {
+        if let (Some(h), Some(sid)) = (self.hive.clone(), self.hive_session_of(id)) {
+            let agent = h.with_state(|s| s.sessions.get(&sid).map(crate::hivemind::is_agent)).unwrap_or(false);
+            if agent {
+                self.closed_sessions.insert(sid);
+                save_closed_sessions(&self.closed_sessions);
+            } else {
+                h.kill(sid);
+            }
+        }
+        self.close_pane(id, event_loop);
     }
 
     fn close_other_tabs(&mut self, keep: usize, event_loop: &ActiveEventLoop) {
@@ -1943,7 +1965,7 @@ impl App {
             }
         }
         for id in ids {
-            self.close_pane(id, event_loop);
+            self.user_close_pane(id, event_loop);
         }
     }
 
@@ -2212,7 +2234,7 @@ impl App {
             PaletteAction::HiveNewSpace => self.new_hive_space(),
             PaletteAction::SplitHorizontal => self.split_focused(SplitDir::Horizontal),
             PaletteAction::SplitVertical => self.split_focused(SplitDir::Vertical),
-            PaletteAction::ClosePane => self.close_pane(self.focused_pane(), event_loop),
+            PaletteAction::ClosePane => self.user_close_pane(self.focused_pane(), event_loop),
             PaletteAction::NextPane => self.focus_next_pane(),
             PaletteAction::OpenFuzzySearch => self.open_fuzzy_search(),
             PaletteAction::OpenSmartInstall => {
@@ -2732,7 +2754,7 @@ impl App {
                         return;
                     }
                     KeyCode::KeyW => {
-                        self.close_pane(self.focused_pane(), event_loop);
+                        self.user_close_pane(self.focused_pane(), event_loop);
                         self.request_redraw();
                         return;
                     }
@@ -4377,6 +4399,26 @@ enum Pick {
     Layout(String),
     Agent { agent: String, place: Place, worktree: bool },
     Task { argv: Vec<String>, title: String, dir: PathBuf },
+}
+
+fn closed_sessions_file() -> Option<PathBuf> {
+    dirs::state_dir().map(|d| d.join("steezy").join("closed-sessions"))
+}
+
+fn load_closed_sessions() -> std::collections::HashSet<u64> {
+    closed_sessions_file()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|t| t.split_whitespace().filter_map(|w| w.parse().ok()).collect())
+        .unwrap_or_default()
+}
+
+fn save_closed_sessions(ids: &std::collections::HashSet<u64>) {
+    let Some(path) = closed_sessions_file() else { return };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let text: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
+    let _ = std::fs::write(path, text.join("\n"));
 }
 
 fn space_order_file() -> PathBuf {
