@@ -1,5 +1,5 @@
 use crate::blocks::{BlockStatus, BlockTracker};
-use crate::browser::{BrowserLine, BrowserLink};
+use crate::browser::ParsedPage;
 use crate::config::{Rgba, Theme};
 use crate::kitty_gfx::{DecodedImage, KittyEvent, KittyGfxScanner, KittyImageStore};
 use crate::media::{parse_osc999_payload, Osc999Action};
@@ -51,9 +51,10 @@ pub enum AppEvent {
     Osc999(PaneId, Osc999Action),
     OscExtra(PaneId, OscExtraEvent),
     VideoFrame(PaneId, DecodedImage),
-    BrowserLoaded(String, Vec<BrowserLine>, Vec<BrowserLink>),
+    BrowserLoaded(String, ParsedPage),
     KittyGfx(PaneId, KittyEvent),
     Exit(PaneId),
+    Hive(crate::hive_link::HiveEvent),
 }
 
 #[derive(Clone)]
@@ -149,6 +150,8 @@ pub struct TerminalPane {
     pub user_vars: std::collections::HashMap<String, String>,
     pub size: TermSize,
     pub last_exit_code: Option<i32>,
+    /// A Hive session pane: its term is sized by the Hive link.
+    pub hive: bool,
 }
 
 impl TerminalPane {
@@ -334,6 +337,7 @@ impl TerminalPane {
             user_vars: std::collections::HashMap::new(),
             size,
             last_exit_code: None,
+            hive: false,
         })
     }
 
@@ -370,6 +374,35 @@ impl TerminalPane {
             user_vars: std::collections::HashMap::new(),
             size,
             last_exit_code: None,
+            hive: false,
+        })
+    }
+
+    /// A pane showing a `hived` session: output arrives through the Hive link
+    /// into `term`, and input and resizes go out through `tx`.
+    pub fn from_hive(
+        id: PaneId,
+        term: Arc<FairMutex<Term<EventProxy>>>,
+        tx: Sender<PtyMsg>,
+        size: TermSize,
+        title: String,
+    ) -> Result<Self, std::io::Error> {
+        Ok(Self {
+            id,
+            term,
+            tx,
+            poller: Arc::new(Poller::new()?),
+            blocks: BlockTracker::new(),
+            kitty_images: KittyImageStore::default(),
+            title,
+            cwd: None,
+            progress: ProgressState::None,
+            progress_at: None,
+            badge_format: None,
+            user_vars: std::collections::HashMap::new(),
+            size,
+            last_exit_code: None,
+            hive: true,
         })
     }
 
@@ -402,7 +435,10 @@ impl TerminalPane {
         };
         let _ = self.tx.send(PtyMsg::Resize(win_size));
         let _ = self.poller.notify();
-        self.term.lock().resize(self.size);
+        // Hive panes resize their own term (only when they control it).
+        if !self.hive {
+            self.term.lock().resize(self.size);
+        }
     }
 
     pub fn scroll_lines(&self, delta: i32) {

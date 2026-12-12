@@ -6,6 +6,7 @@ mod browser;
 mod cmd_fx;
 mod config;
 mod editor;
+mod hive_link;
 mod hivemind;
 mod kitty_gfx;
 mod media;
@@ -16,6 +17,7 @@ mod search;
 mod session;
 mod smart_install;
 mod terminal;
+mod web_view;
 
 use app::App;
 use config::Config;
@@ -26,6 +28,7 @@ use winit::event_loop::EventLoop;
 struct CliArgs {
     working_dir: Option<PathBuf>,
     initial_cmd: Option<Vec<String>>,
+    app_id: Option<String>,
     edit_file: Option<PathBuf>,
     edit_scratch: bool,
     browse_url: Option<String>,
@@ -47,6 +50,7 @@ fn parse_args() -> CliArgs {
     let mut args = raw_args;
     let mut working_dir = None;
     let mut initial_cmd = None;
+    let mut app_id = None;
     let mut edit_file = None;
     let mut edit_scratch = invoked_as_stz;
     let mut browse_url = None;
@@ -101,10 +105,16 @@ fn parse_args() -> CliArgs {
                 ensure_session_daemon(&name, working_dir.as_deref());
                 attach_name = Some(name);
             }
-        } else if arg.starts_with("--app-id=") {
-            // Accepted for xdg-terminal-exec / omarchy compatibility.
+        } else if let Some(id) = arg.strip_prefix("--app-id=") {
+            if !id.is_empty() {
+                app_id = Some(id.to_string());
+            }
         } else if arg == "--app-id" {
-            let _ = args.next();
+            if let Some(id) = args.next() {
+                if !id.is_empty() {
+                    app_id = Some(id);
+                }
+            }
         } else if arg == "-e" || arg == "--" {
             let rest: Vec<String> = args.collect();
             if !rest.is_empty() {
@@ -118,6 +128,7 @@ fn parse_args() -> CliArgs {
     CliArgs {
         working_dir,
         initial_cmd,
+        app_id,
         edit_file,
         edit_scratch,
         browse_url,
@@ -205,6 +216,7 @@ fn main() {
         config,
         cli.working_dir,
         cli.initial_cmd,
+        cli.app_id,
         cli.attach_name,
         cli.edit_file,
         cli.edit_scratch,
