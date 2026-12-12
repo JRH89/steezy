@@ -25,13 +25,14 @@ pub enum ShaderPreset {
     ChromaSplit,
     #[serde(alias = "hivemind")]
     Honeycomb,
+    Prism,
     Screensaver,
     Custom,
 }
 
 #[allow(dead_code)]
 impl ShaderPreset {
-    pub const ALL: [ShaderPreset; 18] = [
+    pub const ALL: [ShaderPreset; 19] = [
         ShaderPreset::Clean,
         ShaderPreset::Crt,
         ShaderPreset::NeonBloom,
@@ -50,6 +51,7 @@ impl ShaderPreset {
         ShaderPreset::Circus,
         ShaderPreset::ChromaSplit,
         ShaderPreset::Honeycomb,
+        ShaderPreset::Prism,
     ];
 
     pub fn label(self) -> &'static str {
@@ -72,6 +74,7 @@ impl ShaderPreset {
             ShaderPreset::Circus => "Circus",
             ShaderPreset::ChromaSplit => "Chroma Split",
             ShaderPreset::Honeycomb => "Hivemind",
+            ShaderPreset::Prism => "Prism",
             ShaderPreset::Screensaver => "Kaleidoscope",
             ShaderPreset::Custom => "Custom WGSL",
         }
@@ -96,7 +99,8 @@ impl ShaderPreset {
             ShaderPreset::Blacklight => ShaderPreset::Circus,
             ShaderPreset::Circus => ShaderPreset::ChromaSplit,
             ShaderPreset::ChromaSplit => ShaderPreset::Honeycomb,
-            ShaderPreset::Honeycomb => ShaderPreset::Clean,
+            ShaderPreset::Honeycomb => ShaderPreset::Prism,
+            ShaderPreset::Prism => ShaderPreset::Clean,
             ShaderPreset::Screensaver => ShaderPreset::Clean,
             ShaderPreset::Custom => ShaderPreset::Clean,
         }
@@ -372,6 +376,42 @@ impl Theme {
         }
     }
 
+    /// The Prism shader's theme: the STEEZY logo's cyan, periwinkle,
+    /// violet and pink on deep indigo.
+    pub fn prism() -> Self {
+        Self {
+            name: "Prism".into(),
+            background: Rgba::from_u8(20, 19, 34, 246),
+            foreground: Rgba::from_u8(232, 232, 245, 255),
+            cursor: Rgba::from_u8(92, 238, 255, 255),
+            selection: Rgba::from_u8(70, 60, 110, 170),
+            accent: Rgba::from_u8(92, 238, 255, 255),
+            border_active: Rgba::from_u8(195, 145, 250, 220),
+            border_inactive: Rgba::from_u8(55, 50, 85, 200),
+            block_running: Rgba::from_u8(160, 180, 255, 220),
+            block_success: Rgba::from_u8(92, 238, 255, 210),
+            block_error: Rgba::from_u8(255, 77, 157, 230),
+            ansi: [
+                Rgba::from_u8(40, 38, 62, 255),
+                Rgba::from_u8(255, 77, 157, 255),
+                Rgba::from_u8(110, 235, 190, 255),
+                Rgba::from_u8(255, 200, 120, 255),
+                Rgba::from_u8(120, 160, 255, 255),
+                Rgba::from_u8(195, 145, 250, 255),
+                Rgba::from_u8(92, 238, 255, 255),
+                Rgba::from_u8(205, 205, 225, 255),
+                Rgba::from_u8(130, 128, 165, 255),
+                Rgba::from_u8(255, 120, 185, 255),
+                Rgba::from_u8(150, 245, 210, 255),
+                Rgba::from_u8(255, 220, 160, 255),
+                Rgba::from_u8(160, 190, 255, 255),
+                Rgba::from_u8(220, 180, 255, 255),
+                Rgba::from_u8(150, 245, 255, 255),
+                Rgba::from_u8(248, 248, 255, 255),
+            ],
+        }
+    }
+
     /// Where Omarchy keeps the current theme's palette.
     pub fn omarchy_colors_path() -> Option<PathBuf> {
         dirs::state_dir()
@@ -450,6 +490,7 @@ impl Theme {
         match name.to_lowercase().as_str() {
             "omarchy" | "system" => Self::omarchy(),
             "hivemind" | "hive" | "honey" => Self::hivemind(),
+            "prism" => Self::prism(),
             "steezy vice" | "steezy_vice" | "vice" => Self::steezy_vice(),
             "tokyo night" | "tokyo_night" | "tokyonight" => Self::tokyo_night(),
             "catppuccin mocha" | "catppuccin_mocha" | "catppuccin" => Self::catppuccin_mocha(),
@@ -480,6 +521,9 @@ pub struct Config {
     pub hivemind: bool,
     /// Hivemind sidebar lists agents under their spaces (Hive's tree view).
     pub hive_sidebar_tree: bool,
+    /// Theme picked inside Hivemind; used instead of the Hivemind theme
+    /// whenever Hivemind opens.
+    pub hivemind_theme: Option<String>,
 }
 
 impl Default for Config {
@@ -501,6 +545,7 @@ impl Default for Config {
             shell: None,
             hivemind: false,
             hive_sidebar_tree: false,
+            hivemind_theme: None,
         }
     }
 }
@@ -539,6 +584,11 @@ impl Config {
         }
     }
 
+    /// The theme Hivemind opens with: the one you picked in it, else Hivemind's.
+    pub fn hive_theme(&self) -> Theme {
+        self.hivemind_theme.as_deref().map_or_else(Theme::hivemind, Theme::by_name)
+    }
+
     pub fn active_theme(&self) -> Theme {
         Theme::by_name(&self.theme)
     }
@@ -569,6 +619,7 @@ mod tests {
             ShaderPreset::Circus,
             ShaderPreset::ChromaSplit,
             ShaderPreset::Honeycomb,
+            ShaderPreset::Prism,
             ShaderPreset::Clean,
         ] {
             s = s.next();

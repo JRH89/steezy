@@ -36,7 +36,13 @@ pub struct HivemindView<'a> {
     pub status_line: &'a str,
     /// Hive's tree view: agents under their spaces, no AGENTS list.
     pub tree: bool,
+    /// First SPACES / AGENTS row shown (each list shows at most five).
+    pub space_scroll: usize,
+    pub agent_scroll: usize,
 }
+
+/// Rows the SPACES and AGENTS lists show before they scroll.
+pub const HIVE_LIST_ROWS: usize = 5;
 
 /// What a click in the Hivemind sidebar hit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,6 +292,11 @@ pub struct Renderer {
     pub last_overview_rects: Vec<(usize, Rect)>,
     pub last_hivemind_agent_rects: Vec<(usize, PaneId, Rect)>,
     pub last_hivemind_hits: Vec<(SidebarHit, Rect)>,
+    /// Where the SPACES and AGENTS lists are, for the mouse wheel.
+    pub hivemind_space_list: Option<Rect>,
+    pub hivemind_agent_list: Option<Rect>,
+    /// How far each list can scroll.
+    pub hivemind_scroll_max: (usize, usize),
     pub last_browser_link_rects: Vec<(usize, Rect)>,
     primary_font_family: String,
     omarchy_faces: Vec<(fontdb::ID, String)>,
@@ -614,6 +625,7 @@ impl Renderer {
             (ShaderPreset::Circus, include_str!("../shaders/post_circus.wgsl")),
             (ShaderPreset::ChromaSplit, include_str!("../shaders/post_chroma.wgsl")),
             (ShaderPreset::Honeycomb, include_str!("../shaders/post_honeycomb.wgsl")),
+            (ShaderPreset::Prism, include_str!("../shaders/post_prism.wgsl")),
             (ShaderPreset::Screensaver, include_str!("../shaders/post_screensaver.wgsl")),
         ] {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -759,6 +771,9 @@ impl Renderer {
             last_overview_rects: Vec::new(),
             last_hivemind_agent_rects: Vec::new(),
             last_hivemind_hits: Vec::new(),
+            hivemind_space_list: None,
+            hivemind_agent_list: None,
+            hivemind_scroll_max: (0, 0),
             last_browser_link_rects: Vec::new(),
             primary_font_family,
             omarchy_faces,
@@ -1218,7 +1233,7 @@ impl Renderer {
         // printed into the terminal: the one pane along the top extends up
         // behind it. With several panes along the top the header gets a frame
         // of its own (drawn with the header below).
-        let content_top = TAB_BAR_H + HEADER_H;
+        let content_top = TAB_BAR_H + if hivemind.is_some() { 0.0 } else { HEADER_H };
         let top_row = panes
             .iter()
             .filter(|p| (p.rect.y - content_top).abs() < 1.5)
@@ -1897,7 +1912,8 @@ impl Renderer {
 
         // Pinned STEEZY header (never scrolls off screen), at the top of the
         // terminal area, beside the Hivemind sidebar when it is open.
-        let show_header = browser.is_none() && editor.is_none();
+        // With Hivemind open it sits at the bottom of the sidebar instead.
+        let show_header = browser.is_none() && editor.is_none() && hivemind.is_none();
         let hdr_x = if hivemind.is_some() { hivemind_sidebar_w() } else { 0.0 };
         let header_rect = Rect {
             x: hdr_x,
@@ -2268,6 +2284,8 @@ impl Renderer {
         // "+ new" / "menu", then AGENTS.
         self.last_hivemind_agent_rects.clear();
         self.last_hivemind_hits.clear();
+        self.hivemind_space_list = None;
+        self.hivemind_agent_list = None;
         if let Some(hm) = hivemind {
             let sh = self.surface_config.height as f32;
             // Scale with the terminal font, like Hive does in its terminal.
@@ -2332,7 +2350,21 @@ impl Renderer {
             let left = 14.0;
             let inner_w = sbw - left - 12.0;
             let line_h = 19.0 * ui.round();
-            let bottom = sh - 30.0 * ui;
+            // The STEEZY header sits above the status line.
+            let hdr_h = 132.0;
+            let status_top = sh - 30.0 * ui;
+            let hdr_top = (status_top - hdr_h).max(sb_top + 200.0);
+            let bottom = hdr_top;
+            let scrollbar = |quads: &mut Vec<QuadInstance>, top: f32, h: f32, first: usize, total: usize| {
+                if total <= HIVE_LIST_ROWS || h <= 0.0 {
+                    return;
+                }
+                let x = sbw - 6.0;
+                quads.push(QuadInstance { rect: [x, top, 3.0, h], color: Rgba { a: 0.25, ..muted }.to_linear_array() });
+                let th = (h * HIVE_LIST_ROWS as f32 / total as f32).max(12.0);
+                let ty = top + (h - th) * first as f32 / (total - HIVE_LIST_ROWS) as f32;
+                quads.push(QuadInstance { rect: [x, ty, 3.0, th], color: theme.accent.to_linear_array() });
+            };
 
             let mut y = sb_top + 14.0;
             text("SPACES", left, y, inner_w, muted, true, false);
@@ -2340,7 +2372,9 @@ impl Renderer {
 
             // SPACES: two lines each, at most about half the height.
             let spaces_bottom = if hm.tree { bottom - line_h * 3.0 } else { sb_top + (bottom - sb_top) * 0.55 };
-            for sp in hm.spaces {
+            let space_first = hm.space_scroll.min(hm.spaces.len().saturating_sub(HIVE_LIST_ROWS));
+            let spaces_top = y - 2.0;
+            for sp in hm.spaces.iter().skip(space_first).take(HIVE_LIST_ROWS) {
                 if y + line_h * 2.0 > spaces_bottom {
                     break;
                 }
@@ -2394,6 +2428,9 @@ impl Renderer {
                     }
                 }
             }
+            let spaces_rect = Rect { x: 0.0, y: spaces_top, w: sbw, h: (y - spaces_top).max(0.0) };
+            self.hivemind_space_list = Some(spaces_rect);
+            scrollbar(&mut overlay_quads, spaces_rect.y, spaces_rect.h - 4.0, space_first, hm.spaces.len());
             if hm.spaces.is_empty() {
                 text("no spaces yet", left + 20.0 * ui, y, inner_w, muted, false, false);
                 y += line_h;
@@ -2424,7 +2461,9 @@ impl Renderer {
                 text("none: run one in a tab", left + 20.0 * ui, y, inner_w, muted, false, false);
                 y += line_h;
             }
-            for a in flat_agents {
+            let agent_first = hm.agent_scroll.min(flat_agents.len().saturating_sub(HIVE_LIST_ROWS));
+            let agents_top = y - 2.0;
+            for a in flat_agents.iter().skip(agent_first).take(HIVE_LIST_ROWS) {
                 if y + line_h * 2.0 > bottom {
                     break;
                 }
@@ -2455,6 +2494,14 @@ impl Renderer {
                 text(&a.detail, x2, y + line_h, inner_w - (x2 - left), muted, false, false);
                 y += line_h * 2.0 + 4.0;
             }
+
+            let agents_rect = Rect { x: 0.0, y: agents_top, w: sbw, h: (y - agents_top).max(0.0) };
+            self.hivemind_agent_list = (!flat_agents.is_empty()).then_some(agents_rect);
+            scrollbar(&mut overlay_quads, agents_rect.y, agents_rect.h - 4.0, agent_first, flat_agents.len());
+            self.hivemind_scroll_max = (
+                hm.spaces.len().saturating_sub(HIVE_LIST_ROWS),
+                flat_agents.len().saturating_sub(HIVE_LIST_ROWS),
+            );
 
             // Local panes: not in hived, status read from their screens.
             if !hm.local.is_empty() && y + line_h * 2.5 < bottom {
@@ -2507,6 +2554,61 @@ impl Renderer {
                     false,
                 );
             }
+
+            // The STEEZY header, shrunk to the sidebar's width.
+            {
+                overlay_quads.push(QuadInstance {
+                    rect: [0.0, hdr_top, sbw - 1.0, 1.0],
+                    color: theme.border_inactive.to_linear_array(),
+                });
+                let art: [(&str, (u8, u8, u8)); 6] = [
+                    ("███████╗████████╗███████╗███████╗███████╗██╗   ██╗", (92, 238, 255)),
+                    ("██╔════╝╚══██╔══╝██╔════╝██╔════╝╚══███╔╝╚██╗ ██╔╝", (120, 210, 255)),
+                    ("███████╗   ██║   █████╗  █████╗    ███╔╝  ╚████╔╝ ", (160, 180, 255)),
+                    ("╚════██║   ██║   ██╔══╝  ██╔══╝   ███╔╝    ╚██╔╝  ", (195, 145, 250)),
+                    ("███████║   ██║   ███████╗███████╗███████╗   ██║   ", (235, 110, 210)),
+                    ("╚══════╝   ╚═╝   ╚══════╝╚══════╝╚══════╝   ╚═╝   ", (255, 77, 157)),
+                ];
+                // Monospace cells are about 0.6em wide; fit 50 of them.
+                let avail = sbw - left * 2.0;
+                let art_size = (avail / (50.0 * 0.6)).clamp(5.0, 11.5);
+                let art_lh = art_size * 1.17;
+                let mut hy = hdr_top + 10.0;
+                for (line, (r, g, b)) in art.iter() {
+                    let mut lbuf = Buffer::new(fs, Metrics::new(art_size, art_lh));
+                    lbuf.set_size(fs, Some(sbw), Some(art_lh + 2.0));
+                    lbuf.set_text(
+                        fs,
+                        line,
+                        Attrs::new().family(Family::Monospace).color(to_glyphon_color(Rgba::from_u8(*r, *g, *b, 255))),
+                        Shaping::Basic,
+                    );
+                    lbuf.shape_until_scroll(fs, false);
+                    overlay_buffers.push((lbuf, left, hy, sb_rect));
+                    hy += art_lh;
+                }
+                hy += 6.0;
+                let small = |s: &str, col: Rgba, y: f32, fs: &mut glyphon::FontSystem, out: &mut Vec<_>| {
+                    let mut b = Buffer::new(fs, Metrics::new(10.5, 13.0));
+                    b.set_size(fs, Some(avail + 10.0), Some(15.0));
+                    b.set_text(fs, s, Attrs::new().family(Family::Monospace).color(to_glyphon_color(col)), Shaping::Basic);
+                    b.shape_until_scroll(fs, false);
+                    out.push((b, left, y, sb_rect));
+                };
+                let info = format!("GPU Native · {} · {}", config.shader.label(), theme.name);
+                small(&info, theme.accent, hy, fs, &mut overlay_buffers);
+                hy += 16.0;
+                let keys_col = Rgba { a: 0.75, ..theme.foreground };
+                for row in [
+                    "^⇧P Palette   ^⇧F Search",
+                    "^⇧I Install   ^⇧H Hivemind",
+                    "^⇧G Browser   ^⇧S Shader",
+                ] {
+                    small(row, keys_col, hy, fs, &mut overlay_buffers);
+                    hy += 13.0;
+                }
+            }
+
         }
 
         // Spatial Workspace Overview (Ctrl+Shift+Space)

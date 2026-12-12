@@ -106,6 +106,9 @@ pub struct App {
     shown_space: Option<u64>,
     /// Agents that finished a turn while you weren't looking (Hive's ✓).
     hive_done: std::collections::HashSet<u64>,
+    /// First row shown in the sidebar's SPACES / AGENTS lists.
+    hive_space_scroll: usize,
+    hive_agent_scroll: usize,
     hive_last_status: HashMap<u64, hive_protocol::AgentStatus>,
     /// What each entry of an open palette pick list stands for.
     pick: Vec<Pick>,
@@ -162,6 +165,7 @@ impl App {
         play_video: Option<String>,
     ) -> Self {
         let theme = config.active_theme();
+        let hive_theme = config.hive_theme();
         let now = Instant::now();
         let mut editor = SteezyEditor::new();
         let standalone_editor = edit_file.is_some() || edit_scratch;
@@ -182,7 +186,7 @@ impl App {
         Self {
             proxy,
             config,
-            theme: if hivemind_at_start { Theme::hivemind() } else { theme.clone() },
+            theme: if hivemind_at_start { hive_theme } else { theme.clone() },
             working_dir,
             initial_cmd,
             app_id,
@@ -213,6 +217,8 @@ impl App {
             hive: hive_at_start,
             shown_space: None,
             hive_done: std::collections::HashSet::new(),
+            hive_space_scroll: 0,
+            hive_agent_scroll: 0,
             hive_last_status: HashMap::new(),
             pick: Vec::new(),
             space_order: load_space_order(),
@@ -307,8 +313,27 @@ impl App {
     /// Switch to Hive's look once; you can still pick another theme inside Hivemind.
     fn enter_hive_theme(&mut self) {
         if self.theme_before_hive.is_none() {
-            let prev = std::mem::replace(&mut self.theme, Theme::hivemind());
+            let prev = std::mem::replace(&mut self.theme, self.config.hive_theme());
             self.theme_before_hive = Some(prev);
+        }
+    }
+
+    /// A theme you chose. Inside Hivemind it becomes Hivemind's theme
+    /// (closing Hivemind goes back to your usual one).
+    fn pick_theme(&mut self, name: &str) {
+        self.theme = Theme::by_name(name);
+        if self.hivemind_open {
+            self.config.hivemind_theme = Some(name.to_string());
+        } else {
+            self.config.theme = name.to_string();
+        }
+        self.config.save();
+    }
+
+    /// Shaders with a theme of their own bring it along when chosen.
+    fn shader_changed(&mut self) {
+        if self.config.shader == ShaderPreset::Prism && self.theme.name != "Prism" {
+            self.pick_theme("Prism");
         }
     }
 
@@ -545,6 +570,11 @@ impl App {
             .find_map(|p| h.session_of(*p))
             .and_then(|sid| h.with_state(|s| s.sessions.get(&sid).map(|i| i.workspace)))
             .or(tab.space)
+            .or_else(|| {
+                // A plain terminal: the space its directory is in.
+                let cwd = self.panes.get(&tab.focused_pane)?.cwd.clone()?;
+                h.with_state(|s| space_for_path(s.workspaces.values(), std::path::Path::new(&cwd)))
+            })
     }
 
     /// Tabs the tab bar shows: in Hivemind, the shown space's tabs plus
@@ -561,11 +591,8 @@ impl App {
                 sp.is_none() || sp == self.shown_space
             })
             .collect();
-        if shown.is_empty() {
-            (0..self.tabs.len()).collect()
-        } else {
-            shown
-        }
+        // A space with no tabs shows none, not every space's tabs.
+        shown
     }
 
     /// Shows space `id`, as clicking it in Hive does: its tabs, or its
@@ -1412,6 +1439,7 @@ impl App {
             }
             if let PhysicalKey::Code(KeyCode::KeyS) = event.physical_key {
                 self.config.shader = self.config.shader.next();
+                self.shader_changed();
                 self.show_toast(format!("Shader: {}", self.config.shader.label()));
                 return;
             }
@@ -1561,6 +1589,7 @@ impl App {
             Some(MagicEffect::Shader(preset, msg)) => {
                 self.shitshow_mode = false;
                 self.config.shader = preset;
+                self.shader_changed();
                 self.success_pulse = 1.0;
                 self.show_toast(msg);
                 true
@@ -1649,7 +1678,8 @@ impl App {
         } else {
             0.0
         };
-        let top = TAB_BAR_H + HEADER_H;
+        // With Hivemind open the header lives in the sidebar.
+        let top = TAB_BAR_H + if self.hivemind_open { 0.0 } else { HEADER_H };
         let Some(w) = self.window.as_ref() else {
             return Rect {
                 x: left,
@@ -2196,21 +2226,19 @@ impl App {
             PaletteAction::ZoomReset => self.reset_zoom(),
             PaletteAction::CycleShader => {
                 self.config.shader = self.config.shader.next();
+                self.shader_changed();
                 self.config.save();
                 self.show_toast(format!("Shader: {}", self.config.shader.label()));
             }
             PaletteAction::LoadCustomShader => self.load_custom_shader(),
             PaletteAction::SetShader(preset) => {
                 self.config.shader = preset;
+                self.shader_changed();
                 self.config.save();
                 self.show_toast(format!("Shader: {}", preset.label()));
             }
             PaletteAction::SetTheme(name) => {
-                self.config.theme = name.to_string();
-                self.theme = Theme::by_name(name);
-                // An explicit pick inside Hivemind sticks after closing it.
-                self.theme_before_hive = None;
-                self.config.save();
+                self.pick_theme(name);
                 self.show_toast(format!("Theme: {name}"));
             }
             PaletteAction::TogglePhysicsCursor => {
@@ -2674,6 +2702,7 @@ impl App {
                     }
                     KeyCode::KeyS => {
                         self.config.shader = self.config.shader.next();
+                self.shader_changed();
                         self.config.save();
                         self.show_toast(format!("Shader: {}", self.config.shader.label()));
                         return;
@@ -3095,6 +3124,7 @@ impl ApplicationHandler<AppEvent> for App {
                             }
                             if let PhysicalKey::Code(KeyCode::KeyS) = event.physical_key {
                                 self.config.shader = self.config.shader.next();
+                self.shader_changed();
                                 self.show_toast(format!("Shader: {}", self.config.shader.label()));
                                 return;
                             }
@@ -3471,7 +3501,24 @@ impl ApplicationHandler<AppEvent> for App {
                     MouseScrollDelta::PixelDelta(pos) => (pos.y / 16.0).round() as i32,
                 };
                 if lines != 0 {
-                    if self.browser.open {
+                    let (px, py) = (self.cursor_pos_px.0 as f32, self.cursor_pos_px.1 as f32);
+                    let over = |r: Option<crate::pane::Rect>| {
+                        r.is_some_and(|r| px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h)
+                    };
+                    let lists = self.renderer.as_ref().filter(|_| self.hivemind_open).map(|r| {
+                        (over(r.hivemind_space_list), over(r.hivemind_agent_list), r.hivemind_scroll_max)
+                    });
+                    // One row per notch; wheel down shows later rows.
+                    let step = |cur: usize, max: usize| {
+                        if lines > 0 { cur.saturating_sub(1) } else { (cur + 1).min(max) }
+                    };
+                    if let Some((true, _, (max, _))) = lists {
+                        self.hive_space_scroll = step(self.hive_space_scroll.min(max), max);
+                        self.request_redraw();
+                    } else if let Some((_, true, (_, max))) = lists {
+                        self.hive_agent_scroll = step(self.hive_agent_scroll.min(max), max);
+                        self.request_redraw();
+                    } else if self.browser.open {
                         self.browser.scroll_by(-(lines as isize));
                         self.request_redraw();
                     } else if let Some((id, col, row)) = {
@@ -3626,6 +3673,7 @@ impl ApplicationHandler<AppEvent> for App {
                             | ShaderPreset::Blacklight
                             | ShaderPreset::Circus
                             | ShaderPreset::ChromaSplit
+                            | ShaderPreset::Prism
                     );
 
                 if self.editor.open {
@@ -3881,6 +3929,8 @@ impl ApplicationHandler<AppEvent> for App {
                         local: &hivemind_agents,
                         status_line: &hive_status,
                         tree: self.config.hive_sidebar_tree,
+                        space_scroll: self.hive_space_scroll,
+                        agent_scroll: self.hive_agent_scroll,
                     })
                 } else {
                     None
