@@ -54,6 +54,7 @@ pub enum AppEvent {
     BrowserLoaded(String, Vec<BrowserLine>, Vec<BrowserLink>),
     KittyGfx(PaneId, KittyEvent),
     Exit(PaneId),
+    Hive(crate::hive_link::HiveEvent),
 }
 
 #[derive(Clone)]
@@ -363,6 +364,33 @@ impl TerminalPane {
             blocks: BlockTracker::new(),
             kitty_images: KittyImageStore::default(),
             title: format!("session:{session_name}"),
+            cwd: None,
+            progress: ProgressState::None,
+            progress_at: None,
+            badge_format: None,
+            user_vars: std::collections::HashMap::new(),
+            size,
+            last_exit_code: None,
+        })
+    }
+
+    /// A pane showing a `hived` session: output arrives through the Hive link
+    /// into `term`, and input and resizes go out through `tx`.
+    pub fn from_hive(
+        id: PaneId,
+        term: Arc<FairMutex<Term<EventProxy>>>,
+        tx: Sender<PtyMsg>,
+        size: TermSize,
+        title: String,
+    ) -> Result<Self, std::io::Error> {
+        Ok(Self {
+            id,
+            term,
+            tx,
+            poller: Arc::new(Poller::new()?),
+            blocks: BlockTracker::new(),
+            kitty_images: KittyImageStore::default(),
+            title,
             cwd: None,
             progress: ProgressState::None,
             progress_at: None,

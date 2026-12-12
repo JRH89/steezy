@@ -16,6 +16,11 @@ pub enum PaletteAction {
     LayoutDev3,
     LayoutQuad2x2,
     SpawnAgentWorktree(&'static str),
+    SpawnAgent(&'static str),
+    HiveTakeControl,
+    HiveTerminate,
+    HiveOpenBoard,
+    HiveNewSpace,
     SplitHorizontal,
     SplitVertical,
     ClosePane,
@@ -142,8 +147,53 @@ impl CommandPalette {
                 },
                 PaletteItem {
                     title: "Hivemind: Toggle Agent Sidebar",
-                    subtitle: "Ctrl+Shift+H",
+                    subtitle: "Ctrl+Shift+H · new terminals run in hived (like hive)",
                     action: PaletteAction::ToggleHivemind,
+                },
+                PaletteItem {
+                    title: "Hivemind: New Claude",
+                    subtitle: "hived session in the current space",
+                    action: PaletteAction::SpawnAgent("claude"),
+                },
+                PaletteItem {
+                    title: "Hivemind: New Codex",
+                    subtitle: "hived session in the current space",
+                    action: PaletteAction::SpawnAgent("codex"),
+                },
+                PaletteItem {
+                    title: "Hivemind: New Gemini",
+                    subtitle: "hived session in the current space",
+                    action: PaletteAction::SpawnAgent("gemini"),
+                },
+                PaletteItem {
+                    title: "Hivemind: New OpenCode",
+                    subtitle: "hived session in the current space",
+                    action: PaletteAction::SpawnAgent("opencode"),
+                },
+                PaletteItem {
+                    title: "Hivemind: Spawn OpenCode in Git Worktree",
+                    subtitle: "Isolated branch + split pane",
+                    action: PaletteAction::SpawnAgentWorktree("opencode"),
+                },
+                PaletteItem {
+                    title: "Hivemind: Take Control of Session",
+                    subtitle: "Ctrl+Shift+A · type here instead of another window",
+                    action: PaletteAction::HiveTakeControl,
+                },
+                PaletteItem {
+                    title: "Hivemind: Terminate Focused Session",
+                    subtitle: "Stops the agent in hived (closing a pane only detaches)",
+                    action: PaletteAction::HiveTerminate,
+                },
+                PaletteItem {
+                    title: "Hivemind: Task Board",
+                    subtitle: "hive board for this space: add, assign and spawn tasks",
+                    action: PaletteAction::HiveOpenBoard,
+                },
+                PaletteItem {
+                    title: "Hivemind: New Space",
+                    subtitle: "A terminal in a space of its own (cd into a repo)",
+                    action: PaletteAction::HiveNewSpace,
                 },
                 PaletteItem {
                     title: "Hivemind: Spawn Claude in Git Worktree",
@@ -324,6 +374,11 @@ impl CommandPalette {
                     title: "Shader: Circus",
                     subtitle: "Spinning big-top rays, falling confetti & rainbow cursor",
                     action: PaletteAction::SetShader(ShaderPreset::Circus),
+                },
+                PaletteItem {
+                    title: "Shader: Chroma Split",
+                    subtitle: "Red/cyan RGB split like a misaligned retro CRT (3D-glasses look)",
+                    action: PaletteAction::SetShader(ShaderPreset::ChromaSplit),
                 },
                 PaletteItem {
                     title: "Arcade: Toggle Combo & WPM Meter",

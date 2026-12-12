@@ -3,22 +3,26 @@ use crate::browser::SteezyBrowser;
 use crate::cmd_fx::match_command_fx;
 use crate::config::{Config, ShaderPreset, Theme};
 use crate::editor::{EditorKey, SteezyEditor};
+use crate::hive_link::{HiveEvent, HiveLink, Launch, LinkStatus};
 use crate::hivemind::{
-    build_worktree_agent_cmd, detect_agent_state, load_hive_tasks, HivemindAgentEntry,
+    activity, build_agent_rows, build_space_rows, detect_agent_state, space_for_path,
+    HivemindAgentEntry, Shown,
 };
 use crate::kitty_gfx::ImagePlacement;
 use crate::media::{Osc999Action, VideoPlayer, VIDEO_IMAGE_ID};
 use crate::palette::{CommandPalette, PaletteAction};
 use crate::pane::{find_neighbor_pane, FocusDir, PaneId, Rect, SplitDir, Tab};
 use crate::renderer::{
-    HivemindView, OverviewCard, PaneRenderInput, PhysicsCursor, PostUniforms, Renderer, TabBarItem,
+    HivemindView, MenuView, OverviewCard, SidebarHit, PaneRenderInput, PhysicsCursor, PostUniforms, Renderer, TabBarItem,
     HEADER_H, HIVEMIND_SIDEBAR_W, TAB_BAR_H,
 };
 use crate::search::SearchOverlay;
 use crate::smart_install::{
     build_auto_install_hook_snippet, build_smart_install_command, SmartInstallOverlay,
 };
-use crate::terminal::{AppEvent, OscExtraEvent, PaneSnapshot, ProgressState, TerminalPane};
+use crate::terminal::{
+    AppEvent, OscExtraEvent, PaneSnapshot, ProgressState, TermSize as PaneTermSize, TerminalPane,
+};
 use alacritty_terminal::term::TermMode;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -29,6 +33,26 @@ use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
+
+/// What a right-click menu item does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuAction {
+    CloseTab(usize),
+    CloseOtherTabs(usize),
+    NewTab,
+    SplitRight,
+    SplitDown,
+    OpenSession(u64),
+    TerminateSession(u64),
+    OpenSpace(u64),
+    NewTerminalIn(u64),
+}
+
+struct ContextMenu {
+    x: f32,
+    y: f32,
+    items: Vec<(&'static str, MenuAction)>,
+}
 
 pub struct App {
     proxy: EventLoopProxy<AppEvent>,
@@ -57,8 +81,17 @@ pub struct App {
     standalone_editor: bool,
     overview_open: bool,
     hivemind_open: bool,
+    context_menu: Option<ContextMenu>,
+    /// Connection to Hive's daemon; started the first time Hivemind opens.
+    hive: Option<HiveLink>,
+    /// The space Hivemind shows; the tab bar lists its tabs (Hive's model).
+    shown_space: Option<u64>,
+    /// Agents that finished a turn while you weren't looking (Hive's ✓).
+    hive_done: std::collections::HashSet<u64>,
+    hive_last_status: HashMap<u64, hive_protocol::AgentStatus>,
+    /// Tab indices in tab-bar order, as last drawn.
+    shown_tabs: Vec<usize>,
     broadcast_input: bool,
-    next_worktree_id: u64,
     dragging_divider: Option<(Vec<bool>, SplitDir, Rect)>,
     modifiers: ModifiersState,
     cursor_pos_px: (f64, f64),
@@ -105,6 +138,8 @@ impl App {
         } else if edit_scratch {
             editor.open_scratch();
         }
+        let hivemind_at_start = config.hivemind;
+        let hive_at_start = hivemind_at_start.then(|| HiveLink::start(proxy.clone()));
         let mut browser = SteezyBrowser::new();
         if let Some(ref url) = browse_url {
             browser.navigate(url, proxy.clone());
@@ -132,9 +167,14 @@ impl App {
             initial_play: play_video,
             standalone_editor,
             overview_open: false,
-            hivemind_open: false,
+            hivemind_open: hivemind_at_start,
+            context_menu: None,
+            hive: hive_at_start,
+            shown_space: None,
+            hive_done: std::collections::HashSet::new(),
+            hive_last_status: HashMap::new(),
+            shown_tabs: Vec::new(),
             broadcast_input: false,
-            next_worktree_id: 1,
             dragging_divider: None,
             modifiers: ModifiersState::empty(),
             cursor_pos_px: (0.0, 0.0),
@@ -218,12 +258,313 @@ impl App {
 
     fn toggle_hivemind(&mut self) {
         self.hivemind_open = !self.hivemind_open;
+        if self.hivemind_open {
+            self.ensure_hive();
+        }
+        self.config.hivemind = self.hivemind_open;
+        self.config.save();
         self.relayout_active_tab();
         self.show_toast(if self.hivemind_open {
-            "Hivemind Mode: ON"
+            "Hivemind ON: new terminals run in hived and survive closing steezy"
         } else {
-            "Hivemind Mode: OFF"
+            "Hivemind OFF: new terminals are local (hived sessions keep running)"
         });
+    }
+
+    /// Starts (or restarts, after a failure) the link to Hive's daemon.
+    fn ensure_hive(&mut self) -> HiveLink {
+        let failed = self.hive.as_ref().is_none_or(|h| {
+            h.with_state(|s| matches!(s.status, Some(LinkStatus::Failed(_))))
+        });
+        if failed {
+            self.hive = Some(HiveLink::start(self.proxy.clone()));
+        }
+        self.hive.clone().expect("hive link started")
+    }
+
+    /// Hivemind is on and its daemon is (or may soon be) reachable.
+    fn hive_usable(&self) -> bool {
+        self.hivemind_open
+            && self.hive.as_ref().is_some_and(|h| {
+                h.with_state(|s| !matches!(s.status, Some(LinkStatus::Failed(_))))
+            })
+    }
+
+    /// The daemon session shown in `pane`, if it is a Hive pane.
+    fn hive_session_of(&self, pane: PaneId) -> Option<u64> {
+        self.hive.as_ref().and_then(|h| h.session_of(pane))
+    }
+
+    fn focused_cwd(&self) -> Option<PathBuf> {
+        let id = self.focused_pane();
+        if let (Some(h), Some(sid)) = (self.hive.as_ref(), self.hive_session_of(id)) {
+            if let Some(cwd) = h.with_state(|s| s.sessions.get(&sid).map(|i| i.cwd.clone())) {
+                return Some(PathBuf::from(cwd));
+            }
+        }
+        self.panes
+            .get(&id)
+            .and_then(|p| p.cwd.clone())
+            .map(PathBuf::from)
+            .or_else(|| self.working_dir.clone())
+            .or_else(|| std::env::current_dir().ok())
+    }
+
+    /// The Hive space of the focused pane: its session's, else the one its
+    /// directory is in.
+    fn current_space(&self) -> Option<u64> {
+        let h = self.hive.as_ref()?;
+        if let Some(sid) = self.hive_session_of(self.focused_pane()) {
+            if let Some(ws) = h.with_state(|s| s.sessions.get(&sid).map(|i| i.workspace)) {
+                return Some(ws);
+            }
+        }
+        let cwd = self.focused_cwd()?;
+        h.with_state(|s| space_for_path(s.workspaces.values(), &cwd))
+    }
+
+    fn pane_size(&self, cols: usize, rows: usize) -> PaneTermSize {
+        let (cell_w, cell_h) = self
+            .renderer
+            .as_ref()
+            .map(|r| (r.cell_w, r.cell_h))
+            .unwrap_or((9.0, 18.0));
+        PaneTermSize {
+            cols: cols.max(4),
+            rows: rows.max(2),
+            cell_w,
+            cell_h,
+        }
+    }
+
+    /// The pane for a new tab or split: a `hived` session when `launch` is
+    /// given or Hivemind is on, a local PTY otherwise.
+    fn make_pane(
+        &mut self,
+        id: PaneId,
+        cols: usize,
+        rows: usize,
+        launch: Option<Launch>,
+    ) -> Result<TerminalPane, std::io::Error> {
+        let launch = match launch {
+            Some(l) => Some(l),
+            None if self.hive_usable() => Some(Launch {
+                cwd: self.focused_cwd(),
+                workspace: self.current_space(),
+                ..Launch::agent("shell")
+            }),
+            None => None,
+        };
+        let Some(launch) = launch else {
+            return self.spawn_pane_with_banner(id, cols, rows, None);
+        };
+        let link = self.ensure_hive();
+        let size = self.pane_size(cols, rows);
+        let title = launch.agent.clone();
+        let (term, tx) =
+            link.open_new(id, launch, size, self.config.scrollback_lines, self.proxy.clone());
+        TerminalPane::from_hive(id, term, tx, size, title)
+    }
+
+    /// Starts `agent` (a Hive agent id) in the current space, in a split.
+    fn spawn_hive_agent(&mut self, agent: &str, worktree: bool) {
+        self.ensure_hive();
+        let launch = Launch {
+            cwd: self.focused_cwd(),
+            worktree,
+            workspace: self.current_space(),
+            ..Launch::agent(agent)
+        };
+        self.split_with(SplitDir::Horizontal, Some(launch));
+        self.show_toast(if worktree {
+            format!("Hivemind: starting {agent} in a new worktree")
+        } else {
+            format!("Hivemind: starting {agent}")
+        });
+    }
+
+    /// Shows a daemon session: focuses its pane, or opens it in a new tab.
+    fn open_hive_session(&mut self, session: u64) {
+        let Some(link) = self.hive.clone() else {
+            return;
+        };
+        if let Some(pane) = link.pane_of(session) {
+            if let Some(idx) = self.tabs.iter().position(|t| {
+                let mut ids = Vec::new();
+                t.split_tree.pane_ids(&mut ids);
+                ids.contains(&pane)
+            }) {
+                self.select_tab(idx);
+                self.tabs[self.active_tab].focused_pane = pane;
+                self.request_redraw();
+                return;
+            }
+        }
+        let Some(renderer) = self.renderer.as_ref() else {
+            return;
+        };
+        let area = self.content_area();
+        let pad = self.config.padding_px * 2.0;
+        let cols = ((area.w - pad) / renderer.cell_w).floor().max(10.0) as usize;
+        let rows = ((area.h - pad) / renderer.cell_h).floor().max(4.0) as usize;
+        let pane_id = PaneId(self.next_pane_id);
+        self.next_pane_id += 1;
+        let tab_id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let size = self.pane_size(cols, rows);
+        let title = link
+            .with_state(|s| s.sessions.get(&session).map(crate::hivemind::session_name))
+            .unwrap_or_else(|| format!("s{session}"));
+        let (term, tx) = link.open_existing(
+            pane_id,
+            session,
+            size,
+            self.config.scrollback_lines,
+            self.proxy.clone(),
+        );
+        match TerminalPane::from_hive(pane_id, term, tx, size, title) {
+            Ok(pane) => {
+                self.panes.insert(pane_id, pane);
+                self.tabs.push(Tab::new(tab_id, pane_id));
+                self.active_tab = self.tabs.len() - 1;
+                self.relayout_active_tab();
+            }
+            Err(e) => log::error!("Failed to open hive session: {e}"),
+        }
+    }
+
+    /// The Hive space a tab belongs to: that of its first Hive pane.
+    fn tab_space(&self, idx: usize) -> Option<u64> {
+        let h = self.hive.as_ref()?;
+        let mut ids = Vec::new();
+        self.tabs.get(idx)?.split_tree.pane_ids(&mut ids);
+        let sid = ids.iter().find_map(|p| h.session_of(*p))?;
+        h.with_state(|s| s.sessions.get(&sid).map(|i| i.workspace))
+    }
+
+    /// Tabs the tab bar shows: in Hivemind, the shown space's tabs plus
+    /// local tabs (which belong to no space); otherwise every tab.
+    fn visible_tabs(&self) -> Vec<usize> {
+        let all: Vec<usize> = (0..self.tabs.len()).collect();
+        if !self.hivemind_open || self.shown_space.is_none() {
+            return all;
+        }
+        let shown: Vec<usize> = all
+            .into_iter()
+            .filter(|i| {
+                let sp = self.tab_space(*i);
+                sp.is_none() || sp == self.shown_space
+            })
+            .collect();
+        if shown.is_empty() {
+            (0..self.tabs.len()).collect()
+        } else {
+            shown
+        }
+    }
+
+    /// Shows space `id`, as clicking it in Hive does: its tabs, or its
+    /// sessions opened as tabs, or a new terminal in it.
+    fn switch_space(&mut self, id: u64) {
+        self.shown_space = Some(id);
+        if let Some(idx) = (0..self.tabs.len()).find(|i| self.tab_space(*i) == Some(id)) {
+            self.select_tab(idx);
+            self.request_redraw();
+            return;
+        }
+        let Some(link) = self.hive.clone() else { return };
+        let (sessions, root) = link.with_state(|s| {
+            let ids: Vec<u64> = s
+                .sessions
+                .values()
+                .filter(|i| i.workspace == id && i.state.is_alive())
+                .map(|i| i.id)
+                .collect();
+            (ids, s.workspaces.get(&id).map(|w| PathBuf::from(&w.root)))
+        });
+        if sessions.is_empty() {
+            let mut launch = Launch::agent("shell");
+            launch.cwd = root;
+            launch.workspace = Some(id);
+            self.new_tab_with(Some(launch));
+        } else {
+            for sid in sessions {
+                self.open_hive_session(sid);
+            }
+        }
+        self.request_redraw();
+    }
+
+    /// Hive's "+ new": a terminal in a new space of its own.
+    fn new_hive_space(&mut self) {
+        self.ensure_hive();
+        let mut launch = Launch::agent("shell");
+        launch.cwd = dirs::home_dir();
+        launch.new_space = true;
+        self.new_tab_with(Some(launch));
+        self.show_toast("New space: cd into a repo and the space becomes it");
+    }
+
+    /// Opens Hive's task board (`hive board`) in a new tab of this space.
+    fn open_hive_board(&mut self) {
+        self.ensure_hive();
+        let mut launch = Launch::agent("shell");
+        launch.cwd = self.focused_cwd();
+        launch.workspace = self.current_space();
+        launch.input = Some("hive board\r".into());
+        self.new_tab_with(Some(launch));
+    }
+
+    /// Notes agents that finish a turn unseen (✓), and clears it when seen.
+    fn track_hive_done(&mut self) {
+        let Some(h) = self.hive.clone() else { return };
+        let seen: std::collections::HashSet<u64> = self
+            .tabs
+            .get(self.active_tab)
+            .map(|t| {
+                let mut ids = Vec::new();
+                t.split_tree.pane_ids(&mut ids);
+                ids.into_iter().filter_map(|p| h.session_of(p)).collect()
+            })
+            .unwrap_or_default();
+        let now: HashMap<u64, hive_protocol::AgentStatus> = h.with_state(|s| {
+            s.sessions
+                .values()
+                .filter(|i| i.state.is_alive())
+                .filter_map(|i| i.presence.as_ref().map(|p| (i.id, p.status)))
+                .collect()
+        });
+        for (id, st) in &now {
+            let was = self.hive_last_status.get(id).copied();
+            if was == Some(hive_protocol::AgentStatus::Working)
+                && *st == hive_protocol::AgentStatus::Idle
+                && !seen.contains(id)
+            {
+                self.hive_done.insert(*id);
+            }
+        }
+        self.hive_done.retain(|id| now.contains_key(id) && !seen.contains(id));
+        self.hive_last_status = now;
+    }
+
+    fn hive_take_control(&mut self) {
+        let pane = self.focused_pane();
+        if self.hive.as_ref().is_some_and(|h| h.take_control(pane)) {
+            self.show_toast("Hivemind: took control of this session");
+        } else {
+            self.show_toast("Not a Hive session");
+        }
+    }
+
+    fn hive_terminate_focused(&mut self) {
+        let pane = self.focused_pane();
+        match (self.hive.as_ref(), self.hive_session_of(pane)) {
+            (Some(h), Some(sid)) => {
+                h.kill(sid);
+                self.show_toast(format!("Hivemind: terminating session {sid}"));
+            }
+            _ => self.show_toast("Not a Hive session"),
+        }
     }
 
     fn toggle_browser(&mut self) {
@@ -391,14 +732,7 @@ impl App {
     }
 
     fn spawn_agent_worktree(&mut self, agent: &str) {
-        let wt_id = self.next_worktree_id;
-        self.next_worktree_id += 1;
-        self.split_focused(SplitDir::Horizontal);
-        let cmd = build_worktree_agent_cmd(agent, wt_id);
-        if let Some(pane) = self.panes.get(&self.focused_pane()) {
-            pane.send_bytes(cmd.into_bytes());
-        }
-        self.show_toast(format!("Hivemind: spawned {agent} in worktree #{wt_id}"));
+        self.spawn_hive_agent(agent, true);
     }
 
     fn toggle_shitshow(&mut self) {
@@ -523,6 +857,8 @@ impl App {
                 self.config.scrollback_lines,
                 self.proxy.clone(),
             )
+        } else if cmd.is_none() && self.hive_usable() {
+            self.make_pane(PaneId(1), cols, rows, None)
         } else {
             self.spawn_pane_with_banner(PaneId(1), cols, rows, cmd.as_deref())
         };
@@ -557,6 +893,10 @@ impl App {
     }
 
     fn new_tab(&mut self) {
+        self.new_tab_with(None);
+    }
+
+    fn new_tab_with(&mut self, launch: Option<Launch>) {
         let Some(renderer) = self.renderer.as_ref() else {
             return;
         };
@@ -570,7 +910,7 @@ impl App {
         let cols = ((area.w - pad) / renderer.cell_w).floor().max(10.0) as usize;
         let rows = ((area.h - pad) / renderer.cell_h).floor().max(4.0) as usize;
 
-        match self.spawn_pane_with_banner(pane_id, cols, rows, None) {
+        match self.make_pane(pane_id, cols, rows, launch) {
             Ok(pane) => {
                 self.panes.insert(pane_id, pane);
                 self.tabs.push(Tab::new(tab_id, pane_id));
@@ -582,15 +922,18 @@ impl App {
     }
 
     fn next_tab(&mut self) {
-        if self.tabs.len() > 1 {
-            self.active_tab = (self.active_tab + 1) % self.tabs.len();
-            self.tabs[self.active_tab].has_activity = false;
-            self.relayout_active_tab();
+        let shown = self.visible_tabs();
+        if shown.len() > 1 {
+            let pos = shown.iter().position(|&i| i == self.active_tab).unwrap_or(0);
+            self.select_tab(shown[(pos + 1) % shown.len()]);
         }
     }
 
     fn select_tab(&mut self, idx: usize) {
         if idx < self.tabs.len() {
+            if let Some(sp) = self.tab_space(idx) {
+                self.shown_space = Some(sp);
+            }
             self.active_tab = idx;
             self.tabs[self.active_tab].has_activity = false;
             self.relayout_active_tab();
@@ -620,10 +963,14 @@ impl App {
     }
 
     fn split_focused(&mut self, dir: SplitDir) {
+        self.split_with(dir, None);
+    }
+
+    fn split_with(&mut self, dir: SplitDir, launch: Option<Launch>) {
         let new_id = PaneId(self.next_pane_id);
         self.next_pane_id += 1;
 
-        match self.spawn_pane_with_banner(new_id, 80, 24, None) {
+        match self.make_pane(new_id, 80, 24, launch) {
             Ok(pane) => {
                 let tab = &mut self.tabs[self.active_tab];
                 if tab.split_tree.split_pane(tab.focused_pane, new_id, dir) {
@@ -668,12 +1015,117 @@ impl App {
                 }
                 self.tabs.remove(tab_idx);
                 self.panes.remove(&id);
+                self.video_players.remove(&id);
+                // Stay on the same tab when one to its left closes.
+                if tab_idx < self.active_tab {
+                    self.active_tab -= 1;
+                }
                 if self.active_tab >= self.tabs.len() {
                     self.active_tab = self.tabs.len() - 1;
                 }
+                self.tabs[self.active_tab].has_activity = false;
                 self.relayout_active_tab();
             }
         }
+    }
+
+    /// Closes every pane in tab `idx` (Hive sessions are only detached).
+    fn close_tab(&mut self, idx: usize, event_loop: &ActiveEventLoop) {
+        let Some(tab) = self.tabs.get(idx) else { return };
+        let mut ids = Vec::new();
+        tab.split_tree.pane_ids(&mut ids);
+        for id in ids {
+            self.close_pane(id, event_loop);
+        }
+    }
+
+    fn close_other_tabs(&mut self, keep: usize, event_loop: &ActiveEventLoop) {
+        let mut ids = Vec::new();
+        for (i, tab) in self.tabs.iter().enumerate() {
+            if i != keep {
+                tab.split_tree.pane_ids(&mut ids);
+            }
+        }
+        for id in ids {
+            self.close_pane(id, event_loop);
+        }
+    }
+
+    fn run_menu_action(&mut self, action: MenuAction, event_loop: &ActiveEventLoop) {
+        match action {
+            MenuAction::CloseTab(i) => self.close_tab(i, event_loop),
+            MenuAction::CloseOtherTabs(i) => self.close_other_tabs(i, event_loop),
+            MenuAction::NewTab => self.new_tab(),
+            MenuAction::SplitRight => self.split_focused(SplitDir::Horizontal),
+            MenuAction::SplitDown => self.split_focused(SplitDir::Vertical),
+            MenuAction::OpenSession(id) => self.open_hive_session(id),
+            MenuAction::OpenSpace(id) => self.switch_space(id),
+            MenuAction::NewTerminalIn(id) => {
+                self.shown_space = Some(id);
+                let root = self.hive.as_ref().and_then(|h| {
+                    h.with_state(|s| s.workspaces.get(&id).map(|w| PathBuf::from(&w.root)))
+                });
+                let mut launch = Launch::agent("shell");
+                launch.cwd = root;
+                launch.workspace = Some(id);
+                self.new_tab_with(Some(launch));
+            }
+            MenuAction::TerminateSession(id) => {
+                if let Some(h) = self.hive.as_ref() {
+                    h.kill(id);
+                    self.show_toast(format!("Hivemind: terminating session {id}"));
+                }
+            }
+        }
+        self.request_redraw();
+    }
+
+    /// Right-click: a menu for the tab or Hivemind session under the mouse.
+    fn open_context_menu(&mut self, px: f32, py: f32) {
+        let Some(r) = self.renderer.as_ref() else { return };
+        let mut items: Vec<(&'static str, MenuAction)> = Vec::new();
+        if py <= TAB_BAR_H {
+            if let Some(idx) = r
+                .last_tab_rects
+                .iter()
+                .position(|rect| rect.contains(px, py))
+                .and_then(|p| self.shown_tabs.get(p).copied())
+            {
+                self.select_tab(idx);
+                items.push(("Close tab", MenuAction::CloseTab(idx)));
+                if self.tabs.len() > 1 {
+                    items.push(("Close other tabs", MenuAction::CloseOtherTabs(idx)));
+                }
+                items.push(("New tab", MenuAction::NewTab));
+                items.push(("Split right", MenuAction::SplitRight));
+                items.push(("Split down", MenuAction::SplitDown));
+            } else {
+                items.push(("New tab", MenuAction::NewTab));
+            }
+        } else if self.hivemind_open && px <= HIVEMIND_SIDEBAR_W {
+            match r
+                .last_hivemind_hits
+                .iter()
+                .find(|(_, rect)| rect.contains(px, py))
+                .map(|(h, _)| *h)
+            {
+                Some(SidebarHit::Session(id)) => {
+                    items.push(("Open", MenuAction::OpenSession(id)));
+                    items.push(("Terminate (stops the agent)", MenuAction::TerminateSession(id)));
+                }
+                Some(SidebarHit::Space(id)) => {
+                    items.push(("Open space", MenuAction::OpenSpace(id)));
+                    items.push(("New terminal here", MenuAction::NewTerminalIn(id)));
+                }
+                _ => {}
+            }
+        } else {
+            items.push(("Split right", MenuAction::SplitRight));
+            items.push(("Split down", MenuAction::SplitDown));
+            items.push(("New tab", MenuAction::NewTab));
+        }
+        self.context_menu = (!items.is_empty()).then_some(ContextMenu { x: px, y: py, items });
+        self.request_redraw();
     }
 
     fn focus_next_pane(&mut self) {
@@ -744,6 +1196,11 @@ impl App {
             PaletteAction::SpawnAgentWorktree(agent) => {
                 self.spawn_agent_worktree(agent);
             }
+            PaletteAction::SpawnAgent(agent) => self.spawn_hive_agent(agent, false),
+            PaletteAction::HiveTakeControl => self.hive_take_control(),
+            PaletteAction::HiveTerminate => self.hive_terminate_focused(),
+            PaletteAction::HiveOpenBoard => self.open_hive_board(),
+            PaletteAction::HiveNewSpace => self.new_hive_space(),
             PaletteAction::SplitHorizontal => self.split_focused(SplitDir::Horizontal),
             PaletteAction::SplitVertical => self.split_focused(SplitDir::Vertical),
             PaletteAction::ClosePane => self.close_pane(self.focused_pane(), event_loop),
@@ -1040,7 +1497,9 @@ impl App {
                     _ => None,
                 };
                 if let Some(i) = idx {
-                    self.select_tab(i);
+                    if let Some(&tab) = self.visible_tabs().get(i) {
+                        self.select_tab(tab);
+                    }
                     self.request_redraw();
                     return;
                 }
@@ -1093,6 +1552,10 @@ impl App {
                     }
                     KeyCode::KeyH => {
                         self.toggle_hivemind();
+                        return;
+                    }
+                    KeyCode::KeyA => {
+                        self.hive_take_control();
                         return;
                     }
                     KeyCode::KeyO => {
@@ -1469,6 +1932,59 @@ impl ApplicationHandler<AppEvent> for App {
                 self.close_pane(id, event_loop);
                 self.request_redraw();
             }
+            AppEvent::Hive(ev) => {
+                match ev {
+                    HiveEvent::Changed => {}
+                    HiveEvent::Notice(msg) => self.show_toast(msg),
+                    HiveEvent::PaneEnded(pane) => {
+                        if self.panes.contains_key(&pane) {
+                            self.close_pane(pane, event_loop);
+                        }
+                    }
+                    HiveEvent::CreateFailed(pane) => {
+                        // Never quit steezy over a session that didn't start.
+                        if self.panes.len() == 1 && self.panes.contains_key(&pane) {
+                            let (cols, rows) = (self.panes[&pane].size.cols, self.panes[&pane].size.rows);
+                            if let Ok(local) = self.spawn_pane_with_banner(pane, cols, rows, None) {
+                                self.panes.insert(pane, local);
+                            }
+                        } else if self.panes.contains_key(&pane) {
+                            self.close_pane(pane, event_loop);
+                        }
+                    }
+                    HiveEvent::LinkLost(panes) => {
+                        // Keep the layout: swap each dead pane for a local shell.
+                        let mut swapped = 0;
+                        for id in panes {
+                            let Some(old) = self.panes.get(&id) else { continue };
+                            let (cols, rows) = (old.size.cols, old.size.rows);
+                            if let Ok(pane) = self.spawn_pane_with_banner(id, cols, rows, None) {
+                                self.panes.insert(id, pane);
+                                swapped += 1;
+                            }
+                        }
+                        let why = self
+                            .hive
+                            .as_ref()
+                            .and_then(|h| {
+                                h.with_state(|s| match &s.status {
+                                    Some(LinkStatus::Failed(e)) => Some(e.clone()),
+                                    _ => None,
+                                })
+                            })
+                            .unwrap_or_else(|| "connection lost".into());
+                        if swapped > 0 {
+                            self.show_toast(format!(
+                                "hived unavailable ({why}); {swapped} pane(s) now local shells"
+                            ));
+                        } else {
+                            self.show_toast(format!("hived unavailable: {why}"));
+                        }
+                        self.relayout_active_tab();
+                    }
+                }
+                self.request_redraw();
+            }
         }
     }
 
@@ -1491,6 +2007,13 @@ impl ApplicationHandler<AppEvent> for App {
                 self.modifiers = mods.state();
             }
             WindowEvent::KeyboardInput { event, .. } => {
+                if event.state == ElementState::Pressed && self.context_menu.is_some() {
+                    self.context_menu = None;
+                    self.request_redraw();
+                    if matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
+                        return;
+                    }
+                }
                 if event.state == ElementState::Pressed {
                     self.last_activity = Instant::now();
                     if self.manual_screensaver {
@@ -1581,7 +2104,15 @@ impl ApplicationHandler<AppEvent> for App {
                     self.manual_screensaver = false;
                     self.request_redraw();
                 }
+                let was_in_tabs = self.cursor_pos_px.1 as f32 <= TAB_BAR_H + 4.0;
                 self.cursor_pos_px = (position.x, position.y);
+                // Hover highlights on tabs and in an open menu.
+                if self.context_menu.is_some()
+                    || was_in_tabs
+                    || position.y as f32 <= TAB_BAR_H + 4.0
+                {
+                    self.request_redraw();
+                }
                 if let Some((path, dir, rect)) = self.dragging_divider.clone() {
                     let ratio = match dir {
                         SplitDir::Horizontal => (position.x as f32 - rect.x) / rect.w.max(1.0),
@@ -1618,6 +2149,43 @@ impl ApplicationHandler<AppEvent> for App {
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                // An open menu takes the next click: run an item, or dismiss.
+                if self.context_menu.is_some() && state == ElementState::Pressed {
+                    let px = self.cursor_pos_px.0 as f32;
+                    let py = self.cursor_pos_px.1 as f32;
+                    let hit = self.renderer.as_ref().and_then(|r| {
+                        r.last_menu_rects.iter().position(|rect| rect.contains(px, py))
+                    });
+                    let menu = self.context_menu.take();
+                    if button == MouseButton::Left {
+                        if let (Some(i), Some(menu)) = (hit, menu) {
+                            if let Some((_, action)) = menu.items.get(i) {
+                                self.run_menu_action(*action, event_loop);
+                            }
+                        }
+                        self.request_redraw();
+                        return;
+                    }
+                    self.request_redraw();
+                    if button != MouseButton::Right {
+                        return;
+                    }
+                }
+                if button == MouseButton::Right && state == ElementState::Pressed {
+                    let px = self.cursor_pos_px.0 as f32;
+                    let py = self.cursor_pos_px.1 as f32;
+                    let in_chrome = py <= TAB_BAR_H
+                        || (self.hivemind_open && px <= HIVEMIND_SIDEBAR_W);
+                    // In a terminal, apps with mouse reporting get the click.
+                    let mouse_app = self
+                        .panes
+                        .get(&self.focused_pane())
+                        .is_some_and(|p| p.term.lock().mode().intersects(TermMode::MOUSE_MODE));
+                    if in_chrome || !mouse_app {
+                        self.open_context_menu(px, py);
+                        return;
+                    }
+                }
                 if button == MouseButton::Middle && state == ElementState::Pressed {
                     let px = self.cursor_pos_px.0 as f32;
                     let py = self.cursor_pos_px.1 as f32;
@@ -1625,13 +2193,10 @@ impl ApplicationHandler<AppEvent> for App {
                         let hit_idx = self
                             .renderer
                             .as_ref()
-                            .and_then(|r| r.last_tab_rects.iter().position(|rect| rect.contains(px, py)));
+                            .and_then(|r| r.last_tab_rects.iter().position(|rect| rect.contains(px, py)))
+                            .and_then(|p| self.shown_tabs.get(p).copied());
                         if let Some(idx) = hit_idx {
-                            let mut ids = Vec::new();
-                            self.tabs[idx].split_tree.pane_ids(&mut ids);
-                            for id in ids {
-                                self.close_pane(id, event_loop);
-                            }
+                            self.close_tab(idx, event_loop);
                             self.request_redraw();
                             return;
                         }
@@ -1680,9 +2245,23 @@ impl ApplicationHandler<AppEvent> for App {
 
                         // Clickable tab pills & '+' button in top bar
                         if py <= TAB_BAR_H {
+                            let close_hit = self.renderer.as_ref().and_then(|r| {
+                                r.last_tab_close_rects
+                                    .iter()
+                                    .position(|rect| rect.contains(px, py))
+                            })
+                            .and_then(|p| self.shown_tabs.get(p).copied());
+                            if let Some(idx) = close_hit {
+                                self.close_tab(idx, event_loop);
+                                self.request_redraw();
+                                return;
+                            }
                             if let Some(r) = self.renderer.as_ref() {
-                                if let Some(idx) =
-                                    r.last_tab_rects.iter().position(|rect| rect.contains(px, py))
+                                if let Some(idx) = r
+                                    .last_tab_rects
+                                    .iter()
+                                    .position(|rect| rect.contains(px, py))
+                                    .and_then(|p| self.shown_tabs.get(p).copied())
                                 {
                                     self.select_tab(idx);
                                     self.request_redraw();
@@ -1697,10 +2276,7 @@ impl ApplicationHandler<AppEvent> for App {
                         }
 
                         // Clickable Hivemind sidebar items
-                        if self.hivemind_open
-                            && px <= HIVEMIND_SIDEBAR_W
-                            && py > TAB_BAR_H + HEADER_H
-                        {
+                        if self.hivemind_open && px <= HIVEMIND_SIDEBAR_W && py > TAB_BAR_H {
                             let agent_hit = self.renderer.as_ref().and_then(|r| {
                                 r.last_hivemind_agent_rects
                                     .iter()
@@ -1713,16 +2289,20 @@ impl ApplicationHandler<AppEvent> for App {
                                 self.request_redraw();
                                 return;
                             }
-                            let spawn_hit = self.renderer.as_ref().and_then(|r| {
-                                r.last_hivemind_spawn_rects
+                            let hit = self.renderer.as_ref().and_then(|r| {
+                                r.last_hivemind_hits
                                     .iter()
                                     .find(|(_, rect)| rect.contains(px, py))
-                                    .map(|(cmd, _)| *cmd)
+                                    .map(|(h, _)| *h)
                             });
-                            if let Some(cmd) = spawn_hit {
-                                self.spawn_agent_worktree(cmd);
-                                return;
+                            match hit {
+                                Some(SidebarHit::Space(id)) => self.switch_space(id),
+                                Some(SidebarHit::Session(id)) => self.open_hive_session(id),
+                                Some(SidebarHit::New) => self.new_hive_space(),
+                                Some(SidebarHit::Menu) => self.palette.toggle(),
+                                None => {}
                             }
+                            self.request_redraw();
                             return;
                         }
 
@@ -1849,6 +2429,12 @@ impl ApplicationHandler<AppEvent> for App {
 
                 let area = self.content_area();
                 let focused = self.focused_pane();
+                if self.hivemind_open {
+                    self.track_hive_done();
+                }
+                let current_space = if self.hivemind_open { self.current_space() } else { None };
+                let shown_tabs = self.visible_tabs();
+                self.shown_tabs = shown_tabs.clone();
                 let (Some(window), Some(renderer)) =
                     (self.window.as_ref(), self.renderer.as_mut())
                 else {
@@ -1906,6 +2492,7 @@ impl ApplicationHandler<AppEvent> for App {
                             | ShaderPreset::LiquidGold
                             | ShaderPreset::Blacklight
                             | ShaderPreset::Circus
+                            | ShaderPreset::ChromaSplit
                     );
 
                 if self.editor.open {
@@ -1939,10 +2526,9 @@ impl ApplicationHandler<AppEvent> for App {
                     }
                 }
 
-                let tab_items: Vec<TabBarItem<'_>> = self
-                    .tabs
+                let tab_items: Vec<TabBarItem<'_>> = shown_tabs
                     .iter()
-                    .enumerate()
+                    .map(|&idx| (idx, &self.tabs[idx]))
                     .map(|(idx, t)| {
                         let status = self
                             .panes
@@ -2047,12 +2633,25 @@ impl ApplicationHandler<AppEvent> for App {
                     }
                 });
 
+                // Which panes show daemon sessions (looked up before reading
+                // the link's state, which holds the same lock).
+                let mut hive_panes: HashMap<PaneId, u64> = HashMap::new();
+                if let Some(h) = self.hive.as_ref() {
+                    for pid in self.panes.keys() {
+                        if let Some(sid) = h.session_of(*pid) {
+                            hive_panes.insert(*pid, sid);
+                        }
+                    }
+                }
                 let hivemind_agents: Vec<HivemindAgentEntry> = if self.hivemind_open {
                     let mut list = Vec::new();
                     for (t_idx, tab) in self.tabs.iter().enumerate() {
                         let mut ids = Vec::new();
                         tab.split_tree.pane_ids(&mut ids);
                         for pid in ids {
+                            if hive_panes.contains_key(&pid) {
+                                continue;
+                            }
                             if let Some(p) = self.panes.get(&pid) {
                                 let lines: Vec<String> = p
                                     .collect_searchable_lines()
@@ -2076,20 +2675,75 @@ impl ApplicationHandler<AppEvent> for App {
                 } else {
                     Vec::new()
                 };
-                let hivemind_tasks = if self.hivemind_open {
-                    let dir = self
-                        .working_dir
-                        .clone()
-                        .or_else(|| std::env::current_dir().ok())
-                        .unwrap_or_default();
-                    load_hive_tasks(&dir)
-                } else {
-                    Vec::new()
-                };
+
+                let focused_session = hive_panes.get(&focused).copied();
+                let active_sessions: std::collections::HashSet<u64> = self
+                    .tabs
+                    .get(self.active_tab)
+                    .map(|t| {
+                        let mut ids = Vec::new();
+                        t.split_tree.pane_ids(&mut ids);
+                        ids.into_iter().filter_map(|p| hive_panes.get(&p).copied()).collect()
+                    })
+                    .unwrap_or_default();
+                let chosen_space = self.shown_space.or(current_space);
+                let hive_done = &self.hive_done;
+                let (hive_error, hive_spaces, hive_agents, hive_status) =
+                    match (self.hivemind_open, self.hive.as_ref()) {
+                        (true, Some(h)) => h.with_state(|st| {
+                            let error = match &st.status {
+                                Some(LinkStatus::Failed(e)) => Some(format!("hived offline: {e}")),
+                                Some(LinkStatus::Connecting) | None => {
+                                    Some("connecting to hived…".to_string())
+                                }
+                                _ => None,
+                            };
+                            let spaces = build_space_rows(
+                                &st.workspaces,
+                                &st.sessions,
+                                &st.git,
+                                hive_done,
+                                chosen_space,
+                            );
+                            let agents = build_agent_rows(&st.workspaces, &st.sessions, hive_done, |id| {
+                                if Some(id) == focused_session {
+                                    Shown::Focused
+                                } else if active_sessions.contains(&id) {
+                                    Shown::Pane
+                                } else {
+                                    Shown::No
+                                }
+                            });
+                            // "#7 claude · steezy · main · working · 18 active"
+                            let alive = st.sessions.values().filter(|i| i.state.is_alive()).count();
+                            let mut status = String::new();
+                            if let Some(i) = focused_session.and_then(|id| st.sessions.get(&id)) {
+                                let mut parts = vec![format!("#{} {}", i.id, crate::hivemind::session_name(i))];
+                                if let Some(w) = st.workspaces.get(&i.workspace) {
+                                    parts.push(w.name.clone());
+                                }
+                                if let Some(b) = &i.branch {
+                                    parts.push(b.clone());
+                                }
+                                if let Some(a) = activity(i, hive_done) {
+                                    parts.push(a.word().to_string());
+                                }
+                                status = parts.join(" · ");
+                            }
+                            if status.is_empty() {
+                                status = format!("{alive} active");
+                            }
+                            (error, spaces, agents, status)
+                        }),
+                        _ => (None, Vec::new(), Vec::new(), String::new()),
+                    };
                 let hivemind_view = if self.hivemind_open {
                     Some(HivemindView {
-                        agents: &hivemind_agents,
-                        tasks: &hivemind_tasks,
+                        error: hive_error.as_deref(),
+                        spaces: &hive_spaces,
+                        agents: &hive_agents,
+                        local: &hivemind_agents,
+                        status_line: &hive_status,
                     })
                 } else {
                     None
@@ -2105,6 +2759,11 @@ impl ApplicationHandler<AppEvent> for App {
                 if self.broadcast_input {
                     mux_parts.push("BROADCAST".into());
                 }
+                if hive_panes.contains_key(&focused)
+                    && !self.hive.as_ref().is_some_and(|h| h.is_controller(focused))
+                {
+                    mux_parts.push("WATCHING (Ctrl+Shift+A)".into());
+                }
                 if self.config.arcade_mode {
                     if let Some(lbl) = self.arcade.hud_label(now) {
                         mux_parts.push(lbl);
@@ -2119,6 +2778,18 @@ impl ApplicationHandler<AppEvent> for App {
                     [0.0, 0.0]
                 };
 
+                let menu_labels: Vec<&str> = self
+                    .context_menu
+                    .as_ref()
+                    .map(|m| m.items.iter().map(|(l, _)| *l).collect())
+                    .unwrap_or_default();
+                let menu_view = self.context_menu.as_ref().map(|m| MenuView {
+                    x: m.x,
+                    y: m.y,
+                    items: &menu_labels,
+                });
+                renderer.last_cursor_px =
+                    (self.cursor_pos_px.0 as f32, self.cursor_pos_px.1 as f32);
                 renderer.render(
                     &self.config,
                     &self.theme,
@@ -2144,6 +2815,7 @@ impl ApplicationHandler<AppEvent> for App {
                     shake_offset,
                     screensaver_active,
                     toast_view,
+                    menu_view.as_ref(),
                     uniforms,
                 );
 

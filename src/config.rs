@@ -22,13 +22,14 @@ pub enum ShaderPreset {
     LiquidGold,
     Blacklight,
     Circus,
+    ChromaSplit,
     Screensaver,
     Custom,
 }
 
 #[allow(dead_code)]
 impl ShaderPreset {
-    pub const ALL: [ShaderPreset; 16] = [
+    pub const ALL: [ShaderPreset; 17] = [
         ShaderPreset::Clean,
         ShaderPreset::Crt,
         ShaderPreset::NeonBloom,
@@ -45,6 +46,7 @@ impl ShaderPreset {
         ShaderPreset::LiquidGold,
         ShaderPreset::Blacklight,
         ShaderPreset::Circus,
+        ShaderPreset::ChromaSplit,
     ];
 
     pub fn label(self) -> &'static str {
@@ -65,6 +67,7 @@ impl ShaderPreset {
             ShaderPreset::LiquidGold => "Liquid Gold",
             ShaderPreset::Blacklight => "Blacklight",
             ShaderPreset::Circus => "Circus",
+            ShaderPreset::ChromaSplit => "Chroma Split",
             ShaderPreset::Screensaver => "Kaleidoscope",
             ShaderPreset::Custom => "Custom WGSL",
         }
@@ -87,7 +90,8 @@ impl ShaderPreset {
             ShaderPreset::Fireworks => ShaderPreset::LiquidGold,
             ShaderPreset::LiquidGold => ShaderPreset::Blacklight,
             ShaderPreset::Blacklight => ShaderPreset::Circus,
-            ShaderPreset::Circus => ShaderPreset::Clean,
+            ShaderPreset::Circus => ShaderPreset::ChromaSplit,
+            ShaderPreset::ChromaSplit => ShaderPreset::Clean,
             ShaderPreset::Screensaver => ShaderPreset::Clean,
             ShaderPreset::Custom => ShaderPreset::Clean,
         }
@@ -356,6 +360,8 @@ pub struct Config {
     pub screensaver_secs: f32,
     pub scrollback_lines: usize,
     pub shell: Option<String>,
+    /// Start with Hivemind on: terminals run in Hive's daemon.
+    pub hivemind: bool,
 }
 
 impl Default for Config {
@@ -375,6 +381,7 @@ impl Default for Config {
             screensaver_secs: 45.0,
             scrollback_lines: 10_000,
             shell: None,
+            hivemind: false,
         }
     }
 }
@@ -441,6 +448,7 @@ mod tests {
             ShaderPreset::LiquidGold,
             ShaderPreset::Blacklight,
             ShaderPreset::Circus,
+            ShaderPreset::ChromaSplit,
             ShaderPreset::Clean,
         ] {
             s = s.next();

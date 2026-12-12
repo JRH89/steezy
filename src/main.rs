@@ -6,6 +6,7 @@ mod browser;
 mod cmd_fx;
 mod config;
 mod editor;
+mod hive_link;
 mod hivemind;
 mod kitty_gfx;
 mod media;
