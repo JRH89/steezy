@@ -1,6 +1,7 @@
 mod app;
 mod arcade;
 mod banner;
+mod clip;
 mod blocks;
 mod browser;
 mod cmd_fx;

@@ -626,6 +626,7 @@ impl Renderer {
             (ShaderPreset::ChromaSplit, include_str!("../shaders/post_chroma.wgsl")),
             (ShaderPreset::Honeycomb, include_str!("../shaders/post_honeycomb.wgsl")),
             (ShaderPreset::Prism, include_str!("../shaders/post_prism.wgsl")),
+            (ShaderPreset::Starliner, include_str!("../shaders/post_starliner.wgsl")),
             (ShaderPreset::Screensaver, include_str!("../shaders/post_screensaver.wgsl")),
         ] {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -2356,8 +2357,8 @@ impl Renderer {
             // The STEEZY header sits above the status line.
             let hdr_h = 132.0;
             let status_top = sh - 30.0 * ui;
-            let hdr_top = (status_top - hdr_h).max(sb_top + 200.0);
-            let bottom = hdr_top;
+            // Lists stop where the header's smallest size would start.
+            let bottom = (status_top - hdr_h).max(sb_top + 200.0);
             let scrollbar = |quads: &mut Vec<QuadInstance>, top: f32, h: f32, first: usize, total: usize| {
                 if total <= HIVE_LIST_ROWS || h <= 0.0 {
                     return;
@@ -2558,8 +2559,10 @@ impl Renderer {
                 );
             }
 
-            // The STEEZY header, shrunk to the sidebar's width.
+            // The STEEZY header, shrunk to the sidebar's width; it starts
+            // right under the lists and fills the room down to the status line.
             {
+                let hdr_top = (y + 14.0).min(bottom);
                 overlay_quads.push(QuadInstance {
                     rect: [0.0, hdr_top, sbw - 1.0, 1.0],
                     color: theme.border_inactive.to_linear_array(),
@@ -2591,24 +2594,75 @@ impl Renderer {
                     hy += art_lh;
                 }
                 hy += 6.0;
+                // Small text, sized from the terminal font.
+                let small_size = (config.font_size * 0.85).max(10.5);
                 let small = |s: &str, col: Rgba, y: f32, fs: &mut glyphon::FontSystem, out: &mut Vec<_>| {
-                    let mut b = Buffer::new(fs, Metrics::new(10.5, 13.0));
-                    b.set_size(fs, Some(avail + 10.0), Some(15.0));
+                    let mut b = Buffer::new(fs, Metrics::new(small_size, small_size * 1.25));
+                    b.set_size(fs, Some(avail + 10.0), Some(small_size * 1.5));
                     b.set_text(fs, s, Attrs::new().family(Family::Monospace).color(to_glyphon_color(col)), Shaping::Basic);
                     b.shape_until_scroll(fs, false);
                     out.push((b, left, y, sb_rect));
                 };
                 let info = format!("GPU Native · {} · {}", config.shader.label(), theme.name);
                 small(&info, theme.accent, hy, fs, &mut overlay_buffers);
-                hy += 16.0;
-                let keys_col = Rgba { a: 0.75, ..theme.foreground };
-                for row in [
-                    "^⇧P Palette   ^⇧F Search",
-                    "^⇧I Install   ^⇧H Hivemind",
-                    "^⇧G Browser   ^⇧S Shader",
-                ] {
-                    small(row, keys_col, hy, fs, &mut overlay_buffers);
-                    hy += 13.0;
+                hy += small_size * 1.5;
+                hy += 4.0;
+                // Hotkeys, as many as fit, in groups.
+                let keys_col = Rgba { a: 0.8, ..theme.foreground };
+                let groups: [(&str, &[(&str, &str)]); 5] = [
+                    ("HIVEMIND", &[
+                        ("Alt 1-9", "focus agent"),
+                        ("Alt ↑↓", "prev / next space"),
+                        ("Alt ←→", "prev / next tab"),
+                        ("^⇧H", "hivemind on / off"),
+                        ("^⇧A", "take control"),
+                    ]),
+                    ("TABS & PANES", &[
+                        ("^⇧T", "new tab"),
+                        ("^⇧Tab", "next tab"),
+                        ("^⇧D / ^⇧E", "split down / right"),
+                        ("^⇧]", "next pane"),
+                        ("Alt+arrows", "move between panes"),
+                        ("^⇧W", "close pane"),
+                    ]),
+                    ("CLIPBOARD", &[
+                        ("^⇧C / ^⇧V", "copy / paste"),
+                        ("Super C / V", "copy / paste"),
+                    ]),
+                    ("TOOLS", &[
+                        ("^⇧P", "command palette"),
+                        ("^⇧F", "search"),
+                        ("^⇧I", "smart install"),
+                        ("^⇧G", "browser"),
+                        ("^⇧S", "next shader"),
+                    ]),
+                    ("VIEW", &[
+                        ("^= / ^-", "font bigger / smaller"),
+                        ("^0", "font reset"),
+                    ]),
+                ];
+                let row_h = small_size * 1.3;
+                let key_w = 11.0 * small_size * 0.62;
+                let limit = status_top - 4.0;
+                'groups: for (title, rows) in groups.iter() {
+                    if hy + row_h * 2.0 > limit {
+                        break;
+                    }
+                    hy += 4.0;
+                    small(title, muted, hy, fs, &mut overlay_buffers);
+                    hy += row_h;
+                    for (key, what) in rows.iter() {
+                        if hy + row_h > limit {
+                            break 'groups;
+                        }
+                        small(key, theme.accent, hy, fs, &mut overlay_buffers);
+                        let mut b = Buffer::new(fs, Metrics::new(small_size, small_size * 1.25));
+                        b.set_size(fs, Some((avail - key_w).max(40.0)), Some(small_size * 1.5));
+                        b.set_text(fs, what, Attrs::new().family(Family::Monospace).color(to_glyphon_color(keys_col)), Shaping::Basic);
+                        b.shape_until_scroll(fs, false);
+                        overlay_buffers.push((b, left + key_w, hy, sb_rect));
+                        hy += row_h;
+                    }
                 }
             }
 

@@ -26,13 +26,14 @@ pub enum ShaderPreset {
     #[serde(alias = "hivemind")]
     Honeycomb,
     Prism,
+    Starliner,
     Screensaver,
     Custom,
 }
 
 #[allow(dead_code)]
 impl ShaderPreset {
-    pub const ALL: [ShaderPreset; 19] = [
+    pub const ALL: [ShaderPreset; 20] = [
         ShaderPreset::Clean,
         ShaderPreset::Crt,
         ShaderPreset::NeonBloom,
@@ -52,6 +53,7 @@ impl ShaderPreset {
         ShaderPreset::ChromaSplit,
         ShaderPreset::Honeycomb,
         ShaderPreset::Prism,
+        ShaderPreset::Starliner,
     ];
 
     pub fn label(self) -> &'static str {
@@ -75,6 +77,7 @@ impl ShaderPreset {
             ShaderPreset::ChromaSplit => "Chroma Split",
             ShaderPreset::Honeycomb => "Hivemind",
             ShaderPreset::Prism => "Prism",
+            ShaderPreset::Starliner => "Starliner",
             ShaderPreset::Screensaver => "Kaleidoscope",
             ShaderPreset::Custom => "Custom WGSL",
         }
@@ -100,7 +103,8 @@ impl ShaderPreset {
             ShaderPreset::Circus => ShaderPreset::ChromaSplit,
             ShaderPreset::ChromaSplit => ShaderPreset::Honeycomb,
             ShaderPreset::Honeycomb => ShaderPreset::Prism,
-            ShaderPreset::Prism => ShaderPreset::Clean,
+            ShaderPreset::Prism => ShaderPreset::Starliner,
+            ShaderPreset::Starliner => ShaderPreset::Clean,
             ShaderPreset::Screensaver => ShaderPreset::Clean,
             ShaderPreset::Custom => ShaderPreset::Clean,
         }
@@ -412,6 +416,41 @@ impl Theme {
         }
     }
 
+    /// The Starliner shader's theme: silver and graphite, quiet and sleek.
+    pub fn starliner() -> Self {
+        Self {
+            name: "Starliner".into(),
+            background: Rgba::from_u8(13, 14, 18, 246),
+            foreground: Rgba::from_u8(218, 222, 230, 255),
+            cursor: Rgba::from_u8(235, 240, 248, 255),
+            selection: Rgba::from_u8(60, 66, 80, 170),
+            accent: Rgba::from_u8(196, 206, 222, 255),
+            border_active: Rgba::from_u8(150, 160, 178, 220),
+            border_inactive: Rgba::from_u8(44, 47, 56, 200),
+            block_running: Rgba::from_u8(158, 190, 240, 220),
+            block_success: Rgba::from_u8(150, 205, 195, 210),
+            block_error: Rgba::from_u8(225, 115, 125, 230),
+            ansi: [
+                Rgba::from_u8(34, 36, 44, 255),
+                Rgba::from_u8(225, 115, 125, 255),
+                Rgba::from_u8(150, 205, 175, 255),
+                Rgba::from_u8(230, 200, 150, 255),
+                Rgba::from_u8(140, 170, 230, 255),
+                Rgba::from_u8(185, 165, 225, 255),
+                Rgba::from_u8(140, 200, 220, 255),
+                Rgba::from_u8(196, 200, 210, 255),
+                Rgba::from_u8(105, 110, 125, 255),
+                Rgba::from_u8(240, 145, 155, 255),
+                Rgba::from_u8(175, 225, 200, 255),
+                Rgba::from_u8(245, 220, 180, 255),
+                Rgba::from_u8(170, 195, 245, 255),
+                Rgba::from_u8(210, 195, 240, 255),
+                Rgba::from_u8(175, 220, 235, 255),
+                Rgba::from_u8(245, 247, 252, 255),
+            ],
+        }
+    }
+
     /// Where Omarchy keeps the current theme's palette.
     pub fn omarchy_colors_path() -> Option<PathBuf> {
         dirs::state_dir()
@@ -491,6 +530,7 @@ impl Theme {
             "omarchy" | "system" => Self::omarchy(),
             "hivemind" | "hive" | "honey" => Self::hivemind(),
             "prism" => Self::prism(),
+            "starliner" => Self::starliner(),
             "steezy vice" | "steezy_vice" | "vice" => Self::steezy_vice(),
             "tokyo night" | "tokyo_night" | "tokyonight" => Self::tokyo_night(),
             "catppuccin mocha" | "catppuccin_mocha" | "catppuccin" => Self::catppuccin_mocha(),
@@ -499,6 +539,8 @@ impl Theme {
         }
     }
 }
+
+static SAVED: std::sync::Mutex<Option<toml::Table>> = std::sync::Mutex::new(None);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -560,13 +602,25 @@ impl Config {
         let Some(path) = Self::config_path() else {
             return Self::default();
         };
-        match std::fs::read_to_string(&path) {
+        let cfg: Self = match std::fs::read_to_string(&path) {
             Ok(raw) => toml::from_str(&raw).unwrap_or_else(|e| {
                 log::warn!("Invalid config at {:?}: {e}; using defaults", path);
                 Self::default()
             }),
             Err(_) => Self::default(),
-        }
+        };
+        cfg.remember_saved();
+        cfg
+    }
+
+    fn as_table(&self) -> Option<toml::Table> {
+        toml::Table::try_from(self).ok()
+    }
+
+    /// What this window last loaded or saved, so a save writes only what
+    /// this window changed and leaves other windows' changes alone.
+    fn remember_saved(&self) {
+        *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = self.as_table();
     }
 
     /// Persist current config (theme, shader, font size, toggles) to `~/.config/steezy/config.toml`.
@@ -577,7 +631,29 @@ impl Config {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if let Ok(serialized) = toml::to_string_pretty(self) {
+        let Some(mine) = self.as_table() else { return };
+        // Start from the file as it is now (another window may have saved),
+        // then apply only the settings this window changed.
+        let mut out: toml::Table = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| toml::from_str(&raw).ok())
+            .unwrap_or_else(|| mine.clone());
+        let mut saved = SAVED.lock().unwrap_or_else(|e| e.into_inner());
+        for (k, v) in &mine {
+            if saved.as_ref().and_then(|t| t.get(k)) != Some(v) {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+        // Settings this window cleared (None) are gone from `mine`.
+        if let Some(t) = saved.as_ref() {
+            for k in t.keys() {
+                if !mine.contains_key(k) {
+                    out.remove(k);
+                }
+            }
+        }
+        *saved = Some(mine);
+        if let Ok(serialized) = toml::to_string_pretty(&out) {
             if let Err(e) = std::fs::write(&path, serialized) {
                 log::warn!("Failed to save config to {:?}: {e}", path);
             }
@@ -620,6 +696,7 @@ mod tests {
             ShaderPreset::ChromaSplit,
             ShaderPreset::Honeycomb,
             ShaderPreset::Prism,
+            ShaderPreset::Starliner,
             ShaderPreset::Clean,
         ] {
             s = s.next();

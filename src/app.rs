@@ -332,8 +332,13 @@ impl App {
 
     /// Shaders with a theme of their own bring it along when chosen.
     fn shader_changed(&mut self) {
-        if self.config.shader == ShaderPreset::Prism && self.theme.name != "Prism" {
-            self.pick_theme("Prism");
+        let paired = match self.config.shader {
+            ShaderPreset::Prism => Some("Prism"),
+            ShaderPreset::Starliner => Some("Starliner"),
+            _ => None,
+        };
+        if let Some(name) = paired.filter(|n| self.theme.name != *n) {
+            self.pick_theme(name);
         }
     }
 
@@ -2305,9 +2310,7 @@ impl App {
     fn copy_selection(&self) {
         if let Some(pane) = self.panes.get(&self.focused_pane()) {
             if let Some(text) = pane.selection_text() {
-                if let Ok(mut cb) = arboard::Clipboard::new() {
-                    let _ = cb.set_text(text);
-                }
+                crate::clip::set(&text);
             }
         }
     }
@@ -2318,10 +2321,8 @@ impl App {
             .get(&self.focused_pane())
             .and_then(|p| p.last_block_text());
         if let Some(text) = text {
-            if let Ok(mut cb) = arboard::Clipboard::new() {
-                let _ = cb.set_text(text);
-                self.show_toast("Copied last block output");
-            }
+            crate::clip::set(&text);
+            self.show_toast("Copied last block output");
         }
     }
 
@@ -2365,8 +2366,8 @@ impl App {
     }
 
     fn paste_clipboard(&self) {
-        if let Ok(mut cb) = arboard::Clipboard::new() {
-            if let Ok(text) = cb.get_text() {
+        {
+            if let Some(text) = crate::clip::get() {
                 if let Some(pane) = self.panes.get(&self.focused_pane()) {
                     let bracketed = pane.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
                     if bracketed {
@@ -2537,6 +2538,19 @@ impl App {
         let ctrl = self.modifiers.control_key();
         let shift = self.modifiers.shift_key();
         let alt = self.modifiers.alt_key();
+
+        // Omarchy's universal clipboard: Super+C / Super+V arrive as
+        // Ctrl+Insert / Shift+Insert.
+        if let PhysicalKey::Code(KeyCode::Insert) = event.physical_key {
+            if ctrl && !shift {
+                self.copy_selection();
+                return;
+            }
+            if shift && !ctrl {
+                self.paste_clipboard();
+                return;
+            }
+        }
 
         if alt && !ctrl {
             if let PhysicalKey::Code(code) = event.physical_key {
@@ -2878,11 +2892,7 @@ impl ApplicationHandler<AppEvent> for App {
                     }
                 }
             }
-            AppEvent::ClipboardStore(text) => {
-                if let Ok(mut cb) = arboard::Clipboard::new() {
-                    let _ = cb.set_text(text);
-                }
-            }
+            AppEvent::ClipboardStore(text) => crate::clip::set(&text),
             AppEvent::Osc133(id, marker, arg) => {
                 if let Some(pane) = self.panes.get_mut(&id) {
                     let line = pane.term.lock().grid().cursor.point.line.0;
@@ -3674,6 +3684,7 @@ impl ApplicationHandler<AppEvent> for App {
                             | ShaderPreset::Circus
                             | ShaderPreset::ChromaSplit
                             | ShaderPreset::Prism
+                            | ShaderPreset::Starliner
                     );
 
                 if self.editor.open {

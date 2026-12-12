@@ -555,6 +555,16 @@ impl CommandPalette {
                     action: PaletteAction::SetTheme("Prism"),
                 },
                 PaletteItem {
+                    title: "Shader: Starliner".into(),
+                    subtitle: "Luxury starship: silver glow, quasar mkdir, black-hole rm, side-on warp for cd".into(),
+                    action: PaletteAction::SetShader(ShaderPreset::Starliner),
+                },
+                PaletteItem {
+                    title: "Theme: Starliner".into(),
+                    subtitle: "Silver and graphite, sleek and minimal".into(),
+                    action: PaletteAction::SetTheme("Starliner"),
+                },
+                PaletteItem {
                     title: "Theme: Omarchy".into(),
                     subtitle: "Matches your current Omarchy theme (follows theme switches)".into(),
                     action: PaletteAction::SetTheme("Omarchy"),
