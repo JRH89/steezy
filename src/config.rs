@@ -23,13 +23,14 @@ pub enum ShaderPreset {
     Blacklight,
     Circus,
     ChromaSplit,
+    Honeycomb,
     Screensaver,
     Custom,
 }
 
 #[allow(dead_code)]
 impl ShaderPreset {
-    pub const ALL: [ShaderPreset; 17] = [
+    pub const ALL: [ShaderPreset; 18] = [
         ShaderPreset::Clean,
         ShaderPreset::Crt,
         ShaderPreset::NeonBloom,
@@ -47,6 +48,7 @@ impl ShaderPreset {
         ShaderPreset::Blacklight,
         ShaderPreset::Circus,
         ShaderPreset::ChromaSplit,
+        ShaderPreset::Honeycomb,
     ];
 
     pub fn label(self) -> &'static str {
@@ -68,6 +70,7 @@ impl ShaderPreset {
             ShaderPreset::Blacklight => "Blacklight",
             ShaderPreset::Circus => "Circus",
             ShaderPreset::ChromaSplit => "Chroma Split",
+            ShaderPreset::Honeycomb => "Honeycomb",
             ShaderPreset::Screensaver => "Kaleidoscope",
             ShaderPreset::Custom => "Custom WGSL",
         }
@@ -91,7 +94,8 @@ impl ShaderPreset {
             ShaderPreset::LiquidGold => ShaderPreset::Blacklight,
             ShaderPreset::Blacklight => ShaderPreset::Circus,
             ShaderPreset::Circus => ShaderPreset::ChromaSplit,
-            ShaderPreset::ChromaSplit => ShaderPreset::Clean,
+            ShaderPreset::ChromaSplit => ShaderPreset::Honeycomb,
+            ShaderPreset::Honeycomb => ShaderPreset::Clean,
             ShaderPreset::Screensaver => ShaderPreset::Clean,
             ShaderPreset::Custom => ShaderPreset::Clean,
         }
@@ -332,8 +336,44 @@ impl Theme {
         }
     }
 
+    /// Honey gold on warm near-black: the Hivemind look.
+    pub fn hivemind() -> Self {
+        Self {
+            name: "Hivemind".into(),
+            background: Rgba::from_u8(18, 14, 8, 246),
+            foreground: Rgba::from_u8(245, 232, 205, 255),
+            cursor: Rgba::from_u8(255, 196, 46, 255),
+            selection: Rgba::from_u8(120, 84, 24, 140),
+            accent: Rgba::from_u8(255, 196, 46, 255),
+            border_active: Rgba::from_u8(255, 176, 40, 210),
+            border_inactive: Rgba::from_u8(70, 54, 30, 180),
+            block_running: Rgba::from_u8(255, 196, 46, 220),
+            block_success: Rgba::from_u8(170, 220, 90, 210),
+            block_error: Rgba::from_u8(255, 92, 60, 230),
+            ansi: [
+                Rgba::from_u8(30, 24, 14, 255),
+                Rgba::from_u8(255, 92, 60, 255),
+                Rgba::from_u8(170, 220, 90, 255),
+                Rgba::from_u8(255, 196, 46, 255),
+                Rgba::from_u8(120, 170, 230, 255),
+                Rgba::from_u8(220, 140, 200, 255),
+                Rgba::from_u8(110, 215, 200, 255),
+                Rgba::from_u8(235, 222, 195, 255),
+                Rgba::from_u8(120, 100, 70, 255),
+                Rgba::from_u8(255, 130, 100, 255),
+                Rgba::from_u8(200, 240, 130, 255),
+                Rgba::from_u8(255, 220, 120, 255),
+                Rgba::from_u8(160, 200, 250, 255),
+                Rgba::from_u8(240, 175, 225, 255),
+                Rgba::from_u8(150, 240, 225, 255),
+                Rgba::from_u8(255, 248, 230, 255),
+            ],
+        }
+    }
+
     pub fn by_name(name: &str) -> Self {
         match name.to_lowercase().as_str() {
+            "hivemind" | "hive" | "honey" => Self::hivemind(),
             "steezy vice" | "steezy_vice" | "vice" => Self::steezy_vice(),
             "tokyo night" | "tokyo_night" | "tokyonight" => Self::tokyo_night(),
             "catppuccin mocha" | "catppuccin_mocha" | "catppuccin" => Self::catppuccin_mocha(),
@@ -449,6 +489,7 @@ mod tests {
             ShaderPreset::Blacklight,
             ShaderPreset::Circus,
             ShaderPreset::ChromaSplit,
+            ShaderPreset::Honeycomb,
             ShaderPreset::Clean,
         ] {
             s = s.next();
@@ -462,6 +503,7 @@ mod tests {
         assert_eq!(Theme::by_name("catppuccin").name, "Catppuccin Mocha");
         assert_eq!(Theme::by_name("gruvbox").name, "Gruvbox Dark");
         assert_eq!(Theme::by_name("unknown").name, "Steezy Dark");
+        assert_eq!(Theme::by_name("hivemind").name, "Hivemind");
     }
 
     #[test]

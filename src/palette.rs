@@ -376,6 +376,16 @@ impl CommandPalette {
                     action: PaletteAction::SetShader(ShaderPreset::Circus),
                 },
                 PaletteItem {
+                    title: "Shader: Honeycomb",
+                    subtitle: "Hivemind hex grid: amber cells light up, honey shimmer, cursor glow",
+                    action: PaletteAction::SetShader(ShaderPreset::Honeycomb),
+                },
+                PaletteItem {
+                    title: "Theme: Hivemind",
+                    subtitle: "Honey gold on warm black",
+                    action: PaletteAction::SetTheme("Hivemind"),
+                },
+                PaletteItem {
                     title: "Shader: Chroma Split",
                     subtitle: "Red/cyan RGB split like a misaligned retro CRT (3D-glasses look)",
                     action: PaletteAction::SetShader(ShaderPreset::ChromaSplit),

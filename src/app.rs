@@ -13,7 +13,7 @@ use crate::media::{Osc999Action, VideoPlayer, VIDEO_IMAGE_ID};
 use crate::palette::{CommandPalette, PaletteAction};
 use crate::pane::{find_neighbor_pane, FocusDir, PaneId, Rect, SplitDir, Tab};
 use crate::renderer::{
-    HivemindView, MenuView, OverviewCard, SidebarHit, PaneRenderInput, PhysicsCursor, PostUniforms, Renderer, TabBarItem,
+    HivemindView, MenuView, OverviewCard, SidebarHit, SplashView, PaneRenderInput, PhysicsCursor, PostUniforms, Renderer, TabBarItem,
     HEADER_H, HIVEMIND_SIDEBAR_W, TAB_BAR_H,
 };
 use crate::search::SearchOverlay;
@@ -82,6 +82,8 @@ pub struct App {
     overview_open: bool,
     hivemind_open: bool,
     context_menu: Option<ContextMenu>,
+    /// When the "welcome to the hivemind" splash appeared.
+    hive_splash: Option<Instant>,
     /// Connection to Hive's daemon; started the first time Hivemind opens.
     hive: Option<HiveLink>,
     /// The space Hivemind shows; the tab bar lists its tabs (Hive's model).
@@ -169,6 +171,7 @@ impl App {
             overview_open: false,
             hivemind_open: hivemind_at_start,
             context_menu: None,
+            hive_splash: hivemind_at_start.then(Instant::now),
             hive: hive_at_start,
             shown_space: None,
             hive_done: std::collections::HashSet::new(),
@@ -260,15 +263,20 @@ impl App {
         self.hivemind_open = !self.hivemind_open;
         if self.hivemind_open {
             self.ensure_hive();
+            self.hive_splash = Some(Instant::now());
+            self.success_pulse = 1.0;
+            self.fx_pulse = 1.0;
+        } else {
+            self.hive_splash = None;
         }
         self.config.hivemind = self.hivemind_open;
         self.config.save();
         self.relayout_active_tab();
-        self.show_toast(if self.hivemind_open {
-            "Hivemind ON: new terminals run in hived and survive closing steezy"
+        if !self.hivemind_open {
+            self.show_toast("Hivemind OFF: new terminals are local (hived sessions keep running)");
         } else {
-            "Hivemind OFF: new terminals are local (hived sessions keep running)"
-        });
+            self.request_redraw();
+        }
     }
 
     /// Starts (or restarts, after a failure) the link to Hive's daemon.
@@ -2007,6 +2015,9 @@ impl ApplicationHandler<AppEvent> for App {
                 self.modifiers = mods.state();
             }
             WindowEvent::KeyboardInput { event, .. } => {
+                if event.state == ElementState::Pressed && self.hive_splash.take().is_some() {
+                    self.request_redraw();
+                }
                 if event.state == ElementState::Pressed && self.context_menu.is_some() {
                     self.context_menu = None;
                     self.request_redraw();
@@ -2149,6 +2160,10 @@ impl ApplicationHandler<AppEvent> for App {
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                if state == ElementState::Pressed && self.hive_splash.take().is_some() {
+                    self.request_redraw();
+                    return;
+                }
                 // An open menu takes the next click: run an item, or dismiss.
                 if self.context_menu.is_some() && state == ElementState::Pressed {
                     let px = self.cursor_pos_px.0 as f32;
@@ -2493,6 +2508,7 @@ impl ApplicationHandler<AppEvent> for App {
                             | ShaderPreset::Blacklight
                             | ShaderPreset::Circus
                             | ShaderPreset::ChromaSplit
+                            | ShaderPreset::Honeycomb
                     );
 
                 if self.editor.open {
@@ -2778,6 +2794,55 @@ impl ApplicationHandler<AppEvent> for App {
                     [0.0, 0.0]
                 };
 
+                const SPLASH_SECS: f32 = 3.6;
+                let splash_t = self
+                    .hive_splash
+                    .map(|at| now.duration_since(at).as_secs_f32())
+                    .filter(|t| *t < SPLASH_SECS && self.hivemind_open);
+                if self.hive_splash.is_some() && splash_t.is_none() {
+                    self.hive_splash = None;
+                }
+                let (splash_stats, splash_daemon) = match (splash_t, self.hive.as_ref()) {
+                    (Some(_), Some(h)) => h.with_state(|st| {
+                        let alive: Vec<_> = st.sessions.values().filter(|i| i.state.is_alive()).collect();
+                        let status_of = |want| {
+                            alive
+                                .iter()
+                                .filter(|i| i.presence.as_ref().is_some_and(|p| p.status == want))
+                                .count()
+                        };
+                        let working = status_of(hive_protocol::AgentStatus::Working);
+                        let blocked = status_of(hive_protocol::AgentStatus::Blocked);
+                        let agents = alive.iter().filter(|i| crate::hivemind::is_agent(i)).count();
+                        let spaces = st.workspaces.len();
+                        let mut parts = Vec::new();
+                        if working > 0 {
+                            parts.push(format!("◐ {working} working"));
+                        }
+                        if blocked > 0 {
+                            parts.push(format!("◆ {blocked} need you"));
+                        }
+                        parts.push(format!("{agents} agents in {spaces} spaces"));
+                        let daemon = match &st.status {
+                            Some(LinkStatus::Connected { daemon_version }) => {
+                                format!("hived {daemon_version} · {} sessions alive", alive.len())
+                            }
+                            Some(LinkStatus::Failed(e)) => format!("hived offline: {e}"),
+                            _ => "waking the hive…".to_string(),
+                        };
+                        (parts.join(" · "), daemon)
+                    }),
+                    _ => (String::new(), String::new()),
+                };
+                let splash_view = splash_t.map(|t| SplashView {
+                    t,
+                    alpha: (t / 0.25).min(1.0).min((SPLASH_SECS - t) / 0.6),
+                    stats: &splash_stats,
+                    daemon: &splash_daemon,
+                });
+                if splash_view.is_some() {
+                    animating = true;
+                }
                 let menu_labels: Vec<&str> = self
                     .context_menu
                     .as_ref()
@@ -2816,6 +2881,7 @@ impl ApplicationHandler<AppEvent> for App {
                     screensaver_active,
                     toast_view,
                     menu_view.as_ref(),
+                    splash_view.as_ref(),
                     uniforms,
                 );
 

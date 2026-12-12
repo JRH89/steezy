@@ -12,7 +12,7 @@ use crate::smart_install::SmartInstallOverlay;
 use crate::terminal::{PaneSnapshot, ProgressState};
 
 pub const TAB_BAR_H: f32 = 30.0;
-pub const HEADER_H: f32 = 134.0;
+pub const HEADER_H: f32 = 142.0;
 pub const HIVEMIND_SIDEBAR_W: f32 = 250.0;
 
 pub struct HivemindView<'a> {
@@ -33,6 +33,48 @@ pub enum SidebarHit {
     Session(u64),
     New,
     Menu,
+}
+
+/// The "welcome to the hivemind" splash shown when Hivemind opens.
+pub struct SplashView<'a> {
+    /// Seconds since it appeared.
+    pub t: f32,
+    /// Fade, 0..=1.
+    pub alpha: f32,
+    /// e.g. `◐ 3 working · ◆ 1 needs you · 18 agents in 7 spaces`
+    pub stats: &'a str,
+    /// e.g. `hived 0.6.2`, or why it isn't reachable.
+    pub daemon: &'a str,
+}
+
+const SPLASH_ART: [&str; 6] = [
+    "██╗  ██╗██╗██╗   ██╗███████╗███╗   ███╗██╗███╗   ██╗██████╗ ",
+    "██║  ██║██║██║   ██║██╔════╝████╗ ████║██║████╗  ██║██╔══██╗",
+    "███████║██║██║   ██║█████╗  ██╔████╔██║██║██╔██╗ ██║██║  ██║",
+    "██╔══██║██║╚██╗ ██╔╝██╔══╝  ██║╚██╔╝██║██║██║╚██╗██║██║  ██║",
+    "██║  ██║██║ ╚████╔╝ ███████╗██║ ╚═╝ ██║██║██║ ╚████║██████╔╝",
+    "╚═╝  ╚═╝╚═╝  ╚═══╝  ╚══════╝╚═╝     ╚═╝╚═╝╚═╝  ╚═══╝╚═════╝ ",
+];
+
+const SPLASH_COMB: [&str; 4] = [
+    " /  \\__/  \\__/  \\__/  \\__/  \\__/  \\__/  \\__/  \\__/  \\__/  \\__/  \\__/  \\__/  \\__/  \\__/  \\",
+    " \\__/  \\__/  \\__/  \\__/  \\__/  \\__/  \\__/  \\__/  \\__/  \\__/  \\__/  \\__/  \\__/  \\__/  \\__/",
+    " /  \\__/  \\__/  \\__/  \\__/  \\__/  \\__/  \\__/  \\__/  \\__/  \\__/  \\__/  \\__/  \\__/  \\__/  \\",
+    " \\__/  \\__/  \\__/  \\__/  \\__/  \\__/  \\__/  \\__/  \\__/  \\__/  \\__/  \\__/  \\__/  \\__/  \\__/",
+];
+
+fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
+    let t = t.clamp(0.0, 1.0);
+    Rgba::new(
+        a.r + (b.r - a.r) * t,
+        a.g + (b.g - a.g) * t,
+        a.b + (b.b - a.b) * t,
+        a.a + (b.a - a.a) * t,
+    )
+}
+
+fn splash_hash(x: f32) -> f32 {
+    (x.sin() * 43758.547).fract().abs()
 }
 
 /// A right-click menu at `(x, y)`.
@@ -559,6 +601,7 @@ impl Renderer {
             (ShaderPreset::Blacklight, include_str!("../shaders/post_blacklight.wgsl")),
             (ShaderPreset::Circus, include_str!("../shaders/post_circus.wgsl")),
             (ShaderPreset::ChromaSplit, include_str!("../shaders/post_chroma.wgsl")),
+            (ShaderPreset::Honeycomb, include_str!("../shaders/post_honeycomb.wgsl")),
             (ShaderPreset::Screensaver, include_str!("../shaders/post_screensaver.wgsl")),
         ] {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -812,6 +855,7 @@ impl Renderer {
         screensaver_active: bool,
         toast: Option<(&str, f32)>,
         menu: Option<&MenuView<'_>>,
+        splash: Option<&SplashView<'_>>,
         uniforms: PostUniforms,
     ) {
         let frame = match self.surface.get_current_texture() {
@@ -1831,7 +1875,7 @@ impl Renderer {
                 Shaping::Basic,
             );
             lbuf.shape_until_scroll(&mut self.font_system, false);
-            overlay_buffers.push((lbuf, hdr_x + 16.0, TAB_BAR_H + 8.0 + i as f32 * 13.5, header_rect));
+            overlay_buffers.push((lbuf, hdr_x + 16.0, TAB_BAR_H + 16.0 + i as f32 * 13.5, header_rect));
         }
         let info_line = format!(
             "STEEZY // GPU Native   |   Shader: {}   |   Theme: {}",
@@ -1849,7 +1893,7 @@ impl Renderer {
             Shaping::Basic,
         );
         ibuf.shape_until_scroll(&mut self.font_system, false);
-        overlay_buffers.push((ibuf, hdr_x + 16.0, TAB_BAR_H + 93.0, header_rect));
+        overlay_buffers.push((ibuf, hdr_x + 16.0, TAB_BAR_H + 101.0, header_rect));
 
         let keys_line = "Ctrl+Shift+P Palette  •  Ctrl+Shift+F Search  •  Ctrl+Shift+I Smart Install  •  Ctrl+Shift+H Hivemind  •  Ctrl+Shift+G Browser  •  Ctrl+Shift+S Shader";
         let mut kbuf = Buffer::new(&mut self.font_system, Metrics::new(11.0, 15.0));
@@ -1863,7 +1907,7 @@ impl Renderer {
             Shaping::Basic,
         );
         kbuf.shape_until_scroll(&mut self.font_system, false);
-        overlay_buffers.push((kbuf, hdr_x + 16.0, TAB_BAR_H + 112.0, header_rect));
+        overlay_buffers.push((kbuf, hdr_x + 16.0, TAB_BAR_H + 120.0, header_rect));
 
         // Command Palette Overlay (Ctrl+Shift+P)
         if palette.open {
@@ -2535,6 +2579,9 @@ impl Renderer {
         let mut menu_quads: Vec<QuadInstance> = Vec::new();
         let mut menu_buffers: Vec<(Buffer, f32, f32, Rect)> = Vec::new();
         self.last_menu_rects.clear();
+        if let Some(sp) = splash {
+            self.draw_splash(sp, theme, hivemind.is_some(), &mut menu_quads, &mut menu_buffers);
+        }
         if let Some(m) = menu {
             let sw = self.surface_config.width as f32;
             let sh = self.surface_config.height as f32;
@@ -2857,6 +2904,154 @@ fn create_post_bind_group(
             },
         ],
     })
+}
+
+impl Renderer {
+    /// "Welcome to the hivemind": honeycomb, shimmering HIVEMIND letters, a
+    /// buzzing bee and live stats, centred over the terminal area.
+    fn draw_splash(
+        &mut self,
+        sp: &SplashView<'_>,
+        theme: &Theme,
+        sidebar: bool,
+        quads: &mut Vec<QuadInstance>,
+        bufs: &mut Vec<(Buffer, f32, f32, Rect)>,
+    ) {
+        let sw = self.surface_config.width as f32;
+        let sh = self.surface_config.height as f32;
+        let left = if sidebar { HIVEMIND_SIDEBAR_W } else { 0.0 };
+        let a = sp.alpha.clamp(0.0, 1.0);
+        // Fills most of the terminal area; pops in slightly larger, then settles.
+        let avail_w = (sw - left - 32.0).max(200.0);
+        let avail_h = (sh - TAB_BAR_H - 32.0).max(200.0);
+        let fit = (avail_w * 0.9 / (7.5 * 76.0)).min(avail_h * 0.9 / (15.0 * 19.0));
+        let scale = fit.clamp(0.8, 3.2);
+        let pop = scale * (1.0 + 0.06 * (1.0 - (sp.t / 0.35).min(1.0)).powi(2));
+        let char_w = 7.5 * pop;
+        let line_h = 15.0 * pop;
+        let box_w = (char_w * 76.0).min(sw - left - 16.0);
+        let box_h = line_h * 19.0;
+        let bx = left + ((sw - left) - box_w) / 2.0;
+        let by = (TAB_BAR_H + (sh - TAB_BAR_H - box_h) / 2.0).max(TAB_BAR_H + 8.0);
+        let rect = Rect { x: bx, y: by, w: box_w, h: box_h };
+
+        let honey = Rgba::from_u8(255, 196, 46, 255);
+        let amber = Rgba::from_u8(255, 132, 24, 255);
+        let fade = |c: Rgba| Rgba { a: c.a * a, ..c };
+
+        // Backdrop with a glowing border that breathes.
+        let glow = 0.55 + 0.45 * (sp.t * 3.0).sin();
+        quads.push(QuadInstance {
+            rect: [bx - 3.0, by - 3.0, box_w + 6.0, box_h + 6.0],
+            color: fade(mix(honey, theme.accent, glow)).to_linear_array(),
+        });
+        quads.push(QuadInstance {
+            rect: [bx, by, box_w, box_h],
+            color: fade(Rgba { a: 0.96, ..theme.background }).to_linear_array(),
+        });
+
+        let font_size = 12.5 * pop;
+        let mut line = |spans: Vec<(String, Rgba)>, x: f32, y: f32, bold: bool| {
+            let fs = &mut self.font_system;
+            let mut b = Buffer::new(fs, Metrics::new(font_size, line_h));
+            b.set_size(fs, Some(box_w), Some(line_h + 4.0));
+            let base = Attrs::new().family(Family::Monospace);
+            let base = if bold { base.weight(Weight::BOLD) } else { base };
+            b.set_rich_text(
+                fs,
+                spans.iter().map(|(t, c)| (t.as_str(), base.color(to_glyphon_color(fade(*c))))),
+                base,
+                Shaping::Advanced,
+            );
+            b.shape_until_scroll(fs, false);
+            bufs.push((b, x, y, rect));
+        };
+        let centered_x = |len: usize| bx + (box_w - len as f32 * char_w) / 2.0;
+
+        // Honeycomb above and below; cells light up at random and pulse.
+        let cols = ((box_w - 16.0) / char_w) as usize;
+        let comb_row = |row: usize, flip: bool| -> Vec<(String, Rgba)> {
+            let src: Vec<char> = SPLASH_COMB[row % 4].chars().take(cols).collect();
+            src.chunks(3)
+                .enumerate()
+                .map(|(i, ch)| {
+                    let cell = (i / 2) as f32 + row as f32 * 17.0 + if flip { 101.0 } else { 0.0 };
+                    let beat = (sp.t * 2.2).floor();
+                    let lit = splash_hash(cell * 12.9 + beat * 7.7) > 0.72;
+                    let wave = 0.5 + 0.5 * (sp.t * 4.0 - i as f32 * 0.25).sin();
+                    let col = if lit {
+                        mix(amber, honey, wave)
+                    } else {
+                        mix(theme.ansi[8], theme.accent, 0.15 * wave)
+                    };
+                    (ch.iter().collect::<String>(), col)
+                })
+                .collect()
+        };
+        let mut y = by + line_h * 0.7;
+        for r in 0..2 {
+            line(comb_row(r, false), bx + 8.0, y, false);
+            y += line_h;
+        }
+
+        // The bee, buzzing along a wobbly path above the letters.
+        let span = box_w - 80.0;
+        let bee_x = bx + 30.0 + (sp.t * 0.45).fract() * span;
+        let bee_y = y + 2.0 * pop + (sp.t * 9.0).sin() * 4.0 * pop;
+        let wing = if (sp.t * 20.0) as i32 % 2 == 0 { "~" } else { "=" };
+        line(
+            vec![
+                (format!("{wing}{wing}"), theme.ansi[8]),
+                ("(".into(), theme.foreground),
+                ("@".into(), honey),
+                (")>".into(), theme.foreground),
+            ],
+            bee_x,
+            bee_y,
+            true,
+        );
+        y += line_h * 1.3;
+
+        // HIVEMIND, with a diagonal shimmer sweeping honey -> accent.
+        let art_x = centered_x(SPLASH_ART[0].chars().count());
+        for (row, art) in SPLASH_ART.iter().enumerate() {
+            let chars: Vec<char> = art.chars().collect();
+            let spans = chars
+                .chunks(2)
+                .enumerate()
+                .map(|(i, ch)| {
+                    let phase = sp.t * 3.2 - (i * 2 + row) as f32 * 0.09;
+                    let k = 0.5 + 0.5 * phase.sin();
+                    let col = if row >= 4 { mix(amber, theme.accent, k * 0.6) } else { mix(honey, theme.accent, k) };
+                    (ch.iter().collect::<String>(), col)
+                })
+                .collect();
+            line(spans, art_x, y, true);
+            y += line_h;
+        }
+        y += line_h * 0.6;
+
+        // Typed-out tagline.
+        let tag = "W E L C O M E   T O   T H E   H I V E M I N D";
+        let shown = ((sp.t / 0.9) * tag.len() as f32).min(tag.len() as f32) as usize;
+        let mut typed: String = tag.chars().take(shown).collect();
+        if shown < tag.len() && (sp.t * 8.0) as i32 % 2 == 0 {
+            typed.push('▌');
+        }
+        line(vec![(typed, theme.foreground)], centered_x(tag.len()), y, true);
+        y += line_h * 1.5;
+        line(vec![(sp.stats.to_string(), honey)], centered_x(sp.stats.chars().count()), y, false);
+        y += line_h;
+        line(vec![(sp.daemon.to_string(), theme.ansi[8])], centered_x(sp.daemon.chars().count()), y, false);
+        y += line_h * 1.3;
+        let hint = "click a space · + new for a fresh one · Ctrl+Shift+A takes control";
+        line(vec![(hint.to_string(), theme.ansi[8])], centered_x(hint.chars().count()), y, false);
+        y += line_h * 1.1;
+        for r in 2..4 {
+            line(comb_row(r, true), bx + 8.0, y, false);
+            y += line_h;
+        }
+    }
 }
 
 fn to_glyphon_color(c: Rgba) -> GlyphonColor {
