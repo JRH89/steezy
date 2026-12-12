@@ -545,6 +545,16 @@ impl CommandPalette {
                     action: PaletteAction::SetShader(ShaderPreset::Honeycomb),
                 },
                 PaletteItem {
+                    title: "Shader: Prism".into(),
+                    subtitle: "STEEZY's logo gradient: comet cursor trail, prism keystroke rings, sweeping edge light".into(),
+                    action: PaletteAction::SetShader(ShaderPreset::Prism),
+                },
+                PaletteItem {
+                    title: "Theme: Prism".into(),
+                    subtitle: "STEEZY's logo colours: cyan, periwinkle, violet and pink".into(),
+                    action: PaletteAction::SetTheme("Prism"),
+                },
+                PaletteItem {
                     title: "Theme: Omarchy".into(),
                     subtitle: "Matches your current Omarchy theme (follows theme switches)".into(),
                     action: PaletteAction::SetTheme("Omarchy"),
