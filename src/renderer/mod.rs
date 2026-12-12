@@ -1717,17 +1717,20 @@ impl Renderer {
 
         // Top Tab Bar + Shader/Theme HUD badge
         let sw = self.surface_config.width as f32;
+        // With Hivemind open the tab bar sits over the terminals only; the
+        // sidebar runs the full height beside it.
+        let bar_x = if hivemind.is_some() { hivemind_sidebar_w() } else { 0.0 };
         overlay_quads.push(QuadInstance {
-            rect: [0.0, 0.0, sw, TAB_BAR_H],
+            rect: [bar_x, 0.0, sw - bar_x, TAB_BAR_H],
             color: theme.background.to_linear_array(),
         });
         overlay_quads.push(QuadInstance {
-            rect: [0.0, TAB_BAR_H - 1.0, sw, 1.0],
+            rect: [bar_x, TAB_BAR_H - 1.0, sw - bar_x, 1.0],
             color: theme.border_inactive.to_linear_array(),
         });
 
-        let mut tab_x = 8.0;
-        let max_tab_x = (sw - 340.0).max(200.0);
+        let mut tab_x = bar_x + 8.0;
+        let max_tab_x = (sw - 340.0).max(bar_x + 200.0);
         self.last_tab_rects.clear();
         self.last_tab_close_rects.clear();
         let (hx, hy) = self.last_cursor_px;
@@ -2297,7 +2300,7 @@ impl Renderer {
             } else {
                 Family::Name(&self.primary_font_family)
             };
-            let sb_top = TAB_BAR_H;
+            let sb_top = 0.0;
             let sb_rect = Rect {
                 x: 0.0,
                 y: sb_top,

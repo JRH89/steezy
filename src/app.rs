@@ -3415,7 +3415,7 @@ impl ApplicationHandler<AppEvent> for App {
                         }
 
                         // Clickable Hivemind sidebar items
-                        if self.hivemind_open && px <= crate::renderer::hivemind_sidebar_w() && py > TAB_BAR_H {
+                        if self.hivemind_open && px <= crate::renderer::hivemind_sidebar_w() {
                             let agent_hit = self.renderer.as_ref().and_then(|r| {
                                 r.last_hivemind_agent_rects
                                     .iter()
