@@ -2595,7 +2595,7 @@ impl Renderer {
                 }
                 hy += 6.0;
                 // Small text, sized from the terminal font.
-                let small_size = (config.font_size * 0.85).max(10.5);
+                let small_size = config.font_size.max(12.0);
                 let small = |s: &str, col: Rgba, y: f32, fs: &mut glyphon::FontSystem, out: &mut Vec<_>| {
                     let mut b = Buffer::new(fs, Metrics::new(small_size, small_size * 1.25));
                     b.set_size(fs, Some(avail + 10.0), Some(small_size * 1.5));
@@ -2611,38 +2611,38 @@ impl Renderer {
                 let keys_col = Rgba { a: 0.8, ..theme.foreground };
                 let groups: [(&str, &[(&str, &str)]); 5] = [
                     ("HIVEMIND", &[
-                        ("Alt 1-9", "focus agent"),
-                        ("Alt ↑↓", "prev / next space"),
-                        ("Alt ←→", "prev / next tab"),
-                        ("^⇧H", "hivemind on / off"),
-                        ("^⇧A", "take control"),
+                        ("Alt+1-9", "focus agent"),
+                        ("Alt+↑↓", "space"),
+                        ("Alt+←→", "tab"),
+                        ("Ctrl+Sh+H", "hivemind"),
+                        ("Ctrl+Sh+A", "take control"),
                     ]),
                     ("TABS & PANES", &[
-                        ("^⇧T", "new tab"),
-                        ("^⇧Tab", "next tab"),
-                        ("^⇧D / ^⇧E", "split down / right"),
-                        ("^⇧]", "next pane"),
-                        ("Alt+arrows", "move between panes"),
-                        ("^⇧W", "close pane"),
+                        ("Ctrl+Sh+T", "new tab"),
+                        ("Ctrl+Sh+Tab", "next tab"),
+                        ("Ctrl+Sh+D/E", "split"),
+                        ("Ctrl+Sh+]", "next pane"),
+                        ("Alt+arrows", "move panes"),
+                        ("Ctrl+Sh+W", "close pane"),
                     ]),
                     ("CLIPBOARD", &[
-                        ("^⇧C / ^⇧V", "copy / paste"),
-                        ("Super C / V", "copy / paste"),
+                        ("Ctrl+Sh+C/V", "copy/paste"),
+                        ("Super+C/V", "copy/paste"),
                     ]),
                     ("TOOLS", &[
-                        ("^⇧P", "command palette"),
-                        ("^⇧F", "search"),
-                        ("^⇧I", "smart install"),
-                        ("^⇧G", "browser"),
-                        ("^⇧S", "next shader"),
+                        ("Ctrl+Sh+P", "palette"),
+                        ("Ctrl+Sh+F", "search"),
+                        ("Ctrl+Sh+I", "smart install"),
+                        ("Ctrl+Sh+G", "browser"),
+                        ("Ctrl+Sh+S", "next shader"),
                     ]),
                     ("VIEW", &[
-                        ("^= / ^-", "font bigger / smaller"),
-                        ("^0", "font reset"),
+                        ("Ctrl+ =/-", "font size"),
+                        ("Ctrl+0", "font reset"),
                     ]),
                 ];
                 let row_h = small_size * 1.3;
-                let key_w = 11.0 * small_size * 0.62;
+                let key_w = 12.0 * small_size * 0.6;
                 let limit = status_top - 4.0;
                 'groups: for (title, rows) in groups.iter() {
                     if hy + row_h * 2.0 > limit {
