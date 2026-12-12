@@ -12,7 +12,7 @@ use crate::palette::{CommandPalette, PaletteAction};
 use crate::pane::{find_neighbor_pane, FocusDir, PaneId, Rect, SplitDir, Tab};
 use crate::renderer::{
     HivemindView, OverviewCard, PaneRenderInput, PhysicsCursor, PostUniforms, Renderer, TabBarItem,
-    HIVEMIND_SIDEBAR_W, TAB_BAR_H,
+    HEADER_H, HIVEMIND_SIDEBAR_W, TAB_BAR_H,
 };
 use crate::search::SearchOverlay;
 use crate::smart_install::{
@@ -458,10 +458,11 @@ impl App {
         } else {
             0.0
         };
+        let top = TAB_BAR_H + HEADER_H;
         let Some(w) = self.window.as_ref() else {
             return Rect {
                 x: left,
-                y: TAB_BAR_H,
+                y: top,
                 w: (800.0 - left).max(1.0),
                 h: 600.0,
             };
@@ -469,9 +470,9 @@ impl App {
         let size = w.inner_size();
         Rect {
             x: left,
-            y: TAB_BAR_H,
+            y: top,
             w: (size.width as f32 - left).max(1.0),
-            h: (size.height as f32 - TAB_BAR_H).max(1.0),
+            h: (size.height as f32 - top).max(1.0),
         }
     }
 
@@ -505,7 +506,7 @@ impl App {
         };
         let pad = self.config.padding_px * 2.0;
         let cols = ((width as f32 - pad) / renderer.cell_w).floor().max(10.0) as usize;
-        let rows = (((height as f32 - TAB_BAR_H) - pad) / renderer.cell_h)
+        let rows = (((height as f32 - TAB_BAR_H - HEADER_H) - pad) / renderer.cell_h)
             .floor()
             .max(4.0) as usize;
 
@@ -1284,9 +1285,12 @@ impl ApplicationHandler<AppEvent> for App {
         if self.window.is_some() {
             return;
         }
-        let attrs = WindowAttributes::default()
+        let mut attrs = WindowAttributes::default()
             .with_title("steezy")
             .with_inner_size(winit::dpi::LogicalSize::new(1220.0, 780.0));
+        if let Some(icon) = load_window_icon() {
+            attrs = attrs.with_window_icon(Some(icon));
+        }
         let window = Arc::new(
             event_loop
                 .create_window(attrs)
@@ -1693,7 +1697,10 @@ impl ApplicationHandler<AppEvent> for App {
                         }
 
                         // Clickable Hivemind sidebar items
-                        if self.hivemind_open && px <= HIVEMIND_SIDEBAR_W && py > TAB_BAR_H {
+                        if self.hivemind_open
+                            && px <= HIVEMIND_SIDEBAR_W
+                            && py > TAB_BAR_H + HEADER_H
+                        {
                             let agent_hit = self.renderer.as_ref().and_then(|r| {
                                 r.last_hivemind_agent_rects
                                     .iter()
@@ -2365,6 +2372,13 @@ pub fn expand_badge_template(
     }
     out.push_str(&rest);
     out
+}
+
+fn load_window_icon() -> Option<winit::window::Icon> {
+    let bytes = include_bytes!("../assets/steezy-icon.png");
+    let img = image::load_from_memory(bytes).ok()?.into_rgba8();
+    let (w, h) = img.dimensions();
+    winit::window::Icon::from_rgba(img.into_raw(), w, h).ok()
 }
 
 fn resolve_badge_text(pane: &TerminalPane) -> Option<String> {

@@ -12,6 +12,7 @@ use crate::smart_install::SmartInstallOverlay;
 use crate::terminal::{PaneSnapshot, ProgressState};
 
 pub const TAB_BAR_H: f32 = 30.0;
+pub const HEADER_H: f32 = 134.0;
 pub const HIVEMIND_SIDEBAR_W: f32 = 250.0;
 
 pub struct HivemindView<'a> {
@@ -1695,6 +1696,75 @@ impl Renderer {
             },
         ));
 
+        // Pinned STEEZY header (never scrolls off screen)
+        let header_rect = Rect {
+            x: 0.0,
+            y: TAB_BAR_H,
+            w: sw,
+            h: HEADER_H,
+        };
+        bg_quads.push(QuadInstance {
+            rect: [0.0, TAB_BAR_H, sw, HEADER_H],
+            color: theme.background.to_linear_array(),
+        });
+        bg_quads.push(QuadInstance {
+            rect: [0.0, TAB_BAR_H + HEADER_H - 1.0, sw, 1.0],
+            color: Rgba::from_u8(92, 238, 255, 95).to_linear_array(),
+        });
+        let banner_art: [(&str, (u8, u8, u8)); 6] = [
+            ("███████╗████████╗███████╗███████╗███████╗██╗   ██╗", (92, 238, 255)),
+            ("██╔════╝╚══██╔══╝██╔════╝██╔════╝╚══███╔╝╚██╗ ██╔╝", (120, 210, 255)),
+            ("███████╗   ██║   █████╗  █████╗    ███╔╝  ╚████╔╝ ", (160, 180, 255)),
+            ("╚════██║   ██║   ██╔══╝  ██╔══╝   ███╔╝    ╚██╔╝  ", (195, 145, 250)),
+            ("███████║   ██║   ███████╗███████╗███████╗   ██║   ", (235, 110, 210)),
+            ("╚══════╝   ╚═╝   ╚══════╝╚══════╝╚══════╝   ╚═╝   ", (255, 77, 157)),
+        ];
+        for (i, (line, (r, g, b))) in banner_art.iter().enumerate() {
+            let mut lbuf = Buffer::new(&mut self.font_system, Metrics::new(11.5, 13.5));
+            lbuf.set_size(&mut self.font_system, Some((sw - 24.0).max(100.0)), Some(16.0));
+            lbuf.set_text(
+                &mut self.font_system,
+                line,
+                Attrs::new()
+                    .family(Family::Monospace)
+                    .color(to_glyphon_color(Rgba::from_u8(*r, *g, *b, 255))),
+                Shaping::Basic,
+            );
+            lbuf.shape_until_scroll(&mut self.font_system, false);
+            overlay_buffers.push((lbuf, 16.0, TAB_BAR_H + 8.0 + i as f32 * 13.5, header_rect));
+        }
+        let info_line = format!(
+            "STEEZY // GPU Native   |   Shader: {}   |   Theme: {}",
+            config.shader.label(),
+            theme.name
+        );
+        let mut ibuf = Buffer::new(&mut self.font_system, Metrics::new(12.0, 16.0));
+        ibuf.set_size(&mut self.font_system, Some((sw - 24.0).max(100.0)), Some(18.0));
+        ibuf.set_text(
+            &mut self.font_system,
+            &info_line,
+            Attrs::new()
+                .family(Family::Monospace)
+                .color(to_glyphon_color(Rgba::from_u8(92, 238, 255, 240))),
+            Shaping::Basic,
+        );
+        ibuf.shape_until_scroll(&mut self.font_system, false);
+        overlay_buffers.push((ibuf, 16.0, TAB_BAR_H + 93.0, header_rect));
+
+        let keys_line = "Ctrl+Shift+P Palette  •  Ctrl+Shift+F Search  •  Ctrl+Shift+I Smart Install  •  Ctrl+Shift+H Hivemind  •  Ctrl+Shift+G Browser  •  Ctrl+Shift+S Shader";
+        let mut kbuf = Buffer::new(&mut self.font_system, Metrics::new(11.0, 15.0));
+        kbuf.set_size(&mut self.font_system, Some((sw - 24.0).max(100.0)), Some(18.0));
+        kbuf.set_text(
+            &mut self.font_system,
+            keys_line,
+            Attrs::new()
+                .family(Family::Monospace)
+                .color(to_glyphon_color(Rgba::from_u8(155, 165, 195, 230))),
+            Shaping::Basic,
+        );
+        kbuf.shape_until_scroll(&mut self.font_system, false);
+        overlay_buffers.push((kbuf, 16.0, TAB_BAR_H + 112.0, header_rect));
+
         // Command Palette Overlay (Ctrl+Shift+P)
         if palette.open {
             let sw = self.surface_config.width as f32;
@@ -1998,18 +2068,19 @@ impl Renderer {
         self.last_hivemind_spawn_rects.clear();
         if let Some(hm) = hivemind {
             let sh = self.surface_config.height as f32;
+            let sb_top = TAB_BAR_H + HEADER_H;
             let sb_rect = Rect {
                 x: 0.0,
-                y: TAB_BAR_H,
+                y: sb_top,
                 w: HIVEMIND_SIDEBAR_W,
-                h: (sh - TAB_BAR_H).max(1.0),
+                h: (sh - sb_top).max(1.0),
             };
             overlay_quads.push(QuadInstance {
                 rect: [sb_rect.x, sb_rect.y, sb_rect.w, sb_rect.h],
                 color: Rgba::from_u8(11, 10, 19, 248).to_linear_array(),
             });
             overlay_quads.push(QuadInstance {
-                rect: [HIVEMIND_SIDEBAR_W - 1.0, TAB_BAR_H, 1.0, sb_rect.h],
+                rect: [HIVEMIND_SIDEBAR_W - 1.0, sb_top, 1.0, sb_rect.h],
                 color: theme.border_inactive.to_linear_array(),
             });
 
@@ -2025,9 +2096,9 @@ impl Renderer {
                 Shaping::Basic,
             );
             hbuf.shape_until_scroll(&mut self.font_system, false);
-            overlay_buffers.push((hbuf, 12.0, TAB_BAR_H + 10.0, sb_rect));
+            overlay_buffers.push((hbuf, 12.0, sb_top + 10.0, sb_rect));
 
-            let mut y = TAB_BAR_H + 38.0;
+            let mut y = sb_top + 38.0;
             for agent in hm.agents.iter().take(12) {
                 let row_rect = Rect {
                     x: 8.0,

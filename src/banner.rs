@@ -30,6 +30,7 @@ pub fn build_banner_bytes(shader_name: &str, theme_name: &str) -> Vec<u8> {
 }
 
 /// Inject the banner directly into the `Term` VT state without touching shell stdin.
+#[allow(dead_code)]
 pub fn render_banner_into_term<T: EventListener>(
     term: &mut Term<T>,
     shader_name: &str,

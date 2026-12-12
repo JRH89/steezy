@@ -1,4 +1,3 @@
-use crate::banner;
 use crate::blocks::{BlockStatus, BlockTracker};
 use crate::browser::{BrowserLine, BrowserLink};
 use crate::config::{Rgba, Theme};
@@ -185,9 +184,7 @@ impl TerminalPane {
             proxy,
         };
         let term = Arc::new(FairMutex::new(Term::new(term_config, &size, listener.clone())));
-        if initial_cmd.is_none() {
-            banner::render_banner_into_term(&mut term.lock(), banner_shader, banner_theme);
-        }
+        let _ = (banner_shader, banner_theme);
 
         let mut tty_opts = tty::Options::default();
         tty_opts
