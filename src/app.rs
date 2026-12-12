@@ -3471,6 +3471,10 @@ impl ApplicationHandler<AppEvent> for App {
                                 Some(SidebarHit::Session(id)) => self.open_hive_session(id),
                                 Some(SidebarHit::New) => self.new_hive_space(),
                                 Some(SidebarHit::Menu) => self.palette.toggle(),
+                                Some(SidebarHit::Hotkeys) => {
+                                    self.config.hotkeys_collapsed = !self.config.hotkeys_collapsed;
+                                    self.config.save();
+                                }
                                 None => {}
                             }
                             self.request_redraw();

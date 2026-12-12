@@ -566,6 +566,8 @@ pub struct Config {
     /// Theme picked inside Hivemind; used instead of the Hivemind theme
     /// whenever Hivemind opens.
     pub hivemind_theme: Option<String>,
+    /// The sidebar's hotkey list is folded away.
+    pub hotkeys_collapsed: bool,
 }
 
 impl Default for Config {
@@ -588,6 +590,7 @@ impl Default for Config {
             hivemind: false,
             hive_sidebar_tree: false,
             hivemind_theme: None,
+            hotkeys_collapsed: false,
         }
     }
 }

@@ -51,6 +51,8 @@ pub enum SidebarHit {
     Session(u64),
     New,
     Menu,
+    /// The HOTKEYS header: folds the list.
+    Hotkeys,
 }
 
 /// The "welcome to the hivemind" splash shown when Hivemind opens.
@@ -2606,7 +2608,16 @@ impl Renderer {
                 let info = format!("GPU Native · {} · {}", config.shader.label(), theme.name);
                 small(&info, theme.accent, hy, fs, &mut overlay_buffers);
                 hy += small_size * 1.5;
-                hy += 4.0;
+                hy += 8.0;
+                // HOTKEYS: a header that folds the list away.
+                let collapsed = config.hotkeys_collapsed;
+                let head = if collapsed { "HOTKEYS  +" } else { "HOTKEYS  -" };
+                small(head, theme.accent, hy, fs, &mut overlay_buffers);
+                self.last_hivemind_hits.push((
+                    SidebarHit::Hotkeys,
+                    Rect { x: 6.0, y: hy - 3.0, w: sbw - 13.0, h: small_size * 1.5 + 4.0 },
+                ));
+                hy += small_size * 1.5;
                 // Hotkeys, as many as fit, in groups.
                 let keys_col = Rgba { a: 0.8, ..theme.foreground };
                 let groups: [(&str, &[(&str, &str)]); 5] = [
@@ -2645,7 +2656,7 @@ impl Renderer {
                 let key_w = 12.0 * small_size * 0.6;
                 let limit = status_top - 4.0;
                 'groups: for (title, rows) in groups.iter() {
-                    if hy + row_h * 2.0 > limit {
+                    if collapsed || hy + row_h * 2.0 > limit {
                         break;
                     }
                     hy += 4.0;
