@@ -1,6 +1,6 @@
 [package]
 name = "steezy"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 description = "A native GPU-accelerated terminal emulator with reactive WGSL shaders, physics cursor, command blocks, and a fuzzy command palette."
 license = "MIT"
