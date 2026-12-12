@@ -13,7 +13,17 @@ use crate::terminal::{PaneSnapshot, ProgressState};
 
 pub const TAB_BAR_H: f32 = 30.0;
 pub const HEADER_H: f32 = 142.0;
-pub const HIVEMIND_SIDEBAR_W: f32 = 250.0;
+/// Hivemind sidebar width: 250px at a 12.5px font, scaled with the font size.
+static SIDEBAR_W_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x437A_0000); // 250.0
+
+pub fn hivemind_sidebar_w() -> f32 {
+    f32::from_bits(SIDEBAR_W_BITS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn set_sidebar_scale(font_size: f32) {
+    let w = (250.0 * (font_size / 12.5).max(0.8)).round();
+    SIDEBAR_W_BITS.store(w.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
 
 pub struct HivemindView<'a> {
     /// Set when hived can't be reached.
@@ -706,6 +716,7 @@ impl Renderer {
             config.font_size,
             config.line_height,
         );
+        set_sidebar_scale(config.font_size);
 
         Self {
             surface,
@@ -798,6 +809,7 @@ impl Renderer {
         );
         self.cell_w = cw;
         self.cell_h = ch;
+        set_sidebar_scale(config.font_size);
     }
 
     pub fn load_custom_shader(&mut self, src: &str) {
@@ -835,6 +847,16 @@ impl Renderer {
                 cache: None,
             });
         self.post_pipelines.insert(ShaderPreset::Custom, pipeline);
+    }
+
+    /// Lay the browser page out for the current window (wrap width + visible rows).
+    pub fn layout_browser(&self, br: &mut SteezyBrowser) {
+        let sw = self.surface_config.width as f32;
+        let sh = self.surface_config.height as f32;
+        let content_top = TAB_BAR_H + 8.0 + 30.0 + 12.0;
+        br.view_rows = (((sh - content_top - 12.0) / self.cell_h).floor() as usize).max(1);
+        let cols = ((sw - 22.0 * 2.0 - 12.0) / self.cell_w.max(1.0)).floor() as usize;
+        br.relayout(cols);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -925,13 +947,14 @@ impl Renderer {
                 Family::Name(&self.primary_font_family)
             };
             let url_txt = if br.editing_url {
-                format!(" 🌐 {}_", br.url_input)
+                format!(" > {}_", br.url_input)
             } else if !br.link_jump_buf.is_empty() {
-                format!(" 🌐 {}   [link #{}]", br.url_input, br.link_jump_buf)
+                format!(" {}   [link #{}]", br.url_input, br.link_jump_buf)
             } else {
+                let status = if br.loading { "loading… · ".to_string() } else if br.title.is_empty() { String::new() } else { format!("{} · ", br.title) };
                 format!(
-                    " 🌐 {}   (Ctrl+L: URL · j/k: scroll · b: back · r: reload · Esc: close)",
-                    br.url_input
+                    " {}   {}Ctrl+L url · j/k scroll · b/f back/fwd · r reload · Esc close",
+                    br.url_input, status
                 )
             };
             let mut ubuf = Buffer::new(&mut self.font_system, Metrics::new(13.0, 20.0));
@@ -948,36 +971,84 @@ impl Renderer {
             editor_buffers.push((ubuf, 22.0, bar_y + 5.0, br_rect));
 
             let content_top = bar_y + bar_h + 12.0;
+            let content_left = 22.0;
             let visible_rows = (((sh - content_top - 12.0) / self.cell_h).floor() as usize).max(1);
+            let link_col = theme.ansi[12];
+            let code_col = theme.ansi[11];
             for (idx, line) in br.lines.iter().skip(br.scroll).take(visible_rows).enumerate() {
                 let ry = content_top + idx as f32 * self.cell_h;
-                let col = if line.is_heading {
-                    theme.accent
-                } else if line.link_idx.is_some() {
-                    theme.cursor
-                } else {
-                    theme.foreground
-                };
-                if let Some(lidx) = line.link_idx {
-                    self.last_browser_link_rects.push((
-                        lidx,
-                        Rect {
-                            x: 18.0,
-                            y: ry,
-                            w: (sw - 36.0).max(60.0),
-                            h: self.cell_h,
-                        },
-                    ));
+                let lx = content_left + line.indent as f32 * self.cell_w;
+                if line.is_rule {
+                    bg_quads.push(QuadInstance {
+                        rect: [content_left, ry + self.cell_h * 0.5, (sw - 2.0 * content_left).max(1.0), 1.0],
+                        color: theme.border_inactive.to_linear_array(),
+                    });
+                    continue;
                 }
+                if line.spans.is_empty() {
+                    continue;
+                }
+                // Clickable rects per link span (monospace: columns * cell_w).
+                let mut col = 0usize;
+                for span in &line.spans {
+                    let w = span.text.chars().count();
+                    if let Some(lidx) = span.link_idx.filter(|_| !span.marker) {
+                        let x = lx + col as f32 * self.cell_w;
+                        let width = w as f32 * self.cell_w;
+                        self.last_browser_link_rects.push((
+                            lidx,
+                            Rect { x, y: ry, w: width, h: self.cell_h },
+                        ));
+                        let hovered = Rect { x, y: ry, w: width, h: self.cell_h }
+                            .contains(self.last_cursor_px.0, self.last_cursor_px.1);
+                        // Underline links; brighter on hover.
+                        let mut u = link_col;
+                        u.a = if hovered { 0.9 } else { 0.35 };
+                        bg_quads.push(QuadInstance {
+                            rect: [x, ry + self.cell_h - 2.0, width, 1.0],
+                            color: u.to_linear_array(),
+                        });
+                    }
+                    col += w;
+                }
+                let base = Attrs::new().family(primary_family);
+                let spans: Vec<(&str, Attrs)> = line
+                    .spans
+                    .iter()
+                    .map(|sp| {
+                        let c = if sp.marker {
+                            Rgba { a: 0.4, ..theme.foreground }
+                        } else if line.is_heading {
+                            theme.accent
+                        } else if sp.link_idx.is_some() {
+                            link_col
+                        } else if sp.code {
+                            code_col
+                        } else {
+                            theme.foreground
+                        };
+                        let mut at = base.clone().color(to_glyphon_color(c));
+                        if sp.bold || line.is_heading {
+                            at = at.weight(Weight::BOLD);
+                        }
+                        (sp.text.as_str(), at)
+                    })
+                    .collect();
                 let mut lbuf = Buffer::new(&mut self.font_system, metrics);
-                lbuf.set_size(&mut self.font_system, Some((sw - 44.0).max(80.0)), Some(self.cell_h + 2.0));
-                let mut attrs = Attrs::new().family(primary_family).color(to_glyphon_color(col));
-                if line.is_heading {
-                    attrs = attrs.weight(Weight::BOLD);
-                }
-                lbuf.set_text(&mut self.font_system, &line.text, attrs, Shaping::Advanced);
+                lbuf.set_size(&mut self.font_system, Some((sw - lx - 12.0).max(80.0)), Some(self.cell_h + 2.0));
+                lbuf.set_rich_text(&mut self.font_system, spans, base, Shaping::Advanced);
                 lbuf.shape_until_scroll(&mut self.font_system, false);
-                editor_buffers.push((lbuf, 22.0, ry, br_rect));
+                editor_buffers.push((lbuf, lx, ry, br_rect));
+            }
+            // Scrollbar
+            if br.lines.len() > visible_rows {
+                let track_h = sh - content_top - 12.0;
+                let thumb_h = (track_h * visible_rows as f32 / br.lines.len() as f32).max(20.0);
+                let max = br.lines.len().saturating_sub(visible_rows).max(1) as f32;
+                let thumb_y = content_top + (track_h - thumb_h) * (br.scroll as f32 / max).min(1.0);
+                let mut c = theme.accent;
+                c.a = 0.45;
+                bg_quads.push(QuadInstance { rect: [sw - 8.0, thumb_y, 4.0, thumb_h], color: c.to_linear_array() });
             }
         } else if let Some(ed) = editor {
             let sw = self.surface_config.width as f32;
@@ -1165,19 +1236,7 @@ impl Renderer {
                 frame.y = TAB_BAR_H + 2.0;
                 frame.h += pane.rect.y - frame.y;
             }
-            bg_quads.push(QuadInstance {
-                rect: [frame.x, frame.y, frame.w, frame.h],
-                color: border_col.to_linear_array(),
-            });
-            bg_quads.push(QuadInstance {
-                rect: [
-                    frame.x + 1.0,
-                    frame.y + 1.0,
-                    (frame.w - 2.0).max(0.0),
-                    (frame.h - 2.0).max(0.0),
-                ],
-                color: theme.background.to_linear_array(),
-            });
+            push_framed(&mut bg_quads, [frame.x, frame.y, frame.w, frame.h], 1.0, border_col, theme.background);
 
             // Command block left-gutter status accent
             if config.command_blocks {
@@ -1643,11 +1702,6 @@ impl Renderer {
 
         // Top Tab Bar + Shader/Theme HUD badge
         let sw = self.surface_config.width as f32;
-        // Same glass as a pane: theme background over the accent border colour.
-        overlay_quads.push(QuadInstance {
-            rect: [0.0, 0.0, sw, TAB_BAR_H],
-            color: theme.border_active.to_linear_array(),
-        });
         overlay_quads.push(QuadInstance {
             rect: [0.0, 0.0, sw, TAB_BAR_H],
             color: theme.background.to_linear_array(),
@@ -1843,25 +1897,20 @@ impl Renderer {
 
         // Pinned STEEZY header (never scrolls off screen), at the top of the
         // terminal area, beside the Hivemind sidebar when it is open.
-        let hdr_x = if hivemind.is_some() { HIVEMIND_SIDEBAR_W } else { 0.0 };
+        let show_header = browser.is_none() && editor.is_none();
+        let hdr_x = if hivemind.is_some() { hivemind_sidebar_w() } else { 0.0 };
         let header_rect = Rect {
             x: hdr_x,
             y: TAB_BAR_H,
             w: (sw - hdr_x).max(1.0),
             h: HEADER_H,
         };
-        if !header_in_pane {
+        if show_header && !header_in_pane {
             // Several panes along the top: frame the header like a pane.
             let (x, y, w, h) = (hdr_x + 4.0, TAB_BAR_H + 2.0, (sw - hdr_x - 8.0).max(1.0), HEADER_H - 4.0);
-            bg_quads.push(QuadInstance {
-                rect: [x, y, w, h],
-                color: theme.border_inactive.to_linear_array(),
-            });
-            bg_quads.push(QuadInstance {
-                rect: [x + 1.0, y + 1.0, (w - 2.0).max(0.0), (h - 2.0).max(0.0)],
-                color: theme.background.to_linear_array(),
-            });
+            push_framed(&mut bg_quads, [x, y, w, h], 1.0, theme.border_inactive, theme.background);
         }
+        if show_header {
         let banner_art: [(&str, (u8, u8, u8)); 6] = [
             ("███████╗████████╗███████╗███████╗███████╗██╗   ██╗", (92, 238, 255)),
             ("██╔════╝╚══██╔══╝██╔════╝██╔════╝╚══███╔╝╚██╗ ██╔╝", (120, 210, 255)),
@@ -1915,6 +1964,7 @@ impl Renderer {
         );
         kbuf.shape_until_scroll(&mut self.font_system, false);
         overlay_buffers.push((kbuf, hdr_x + 16.0, TAB_BAR_H + 120.0, header_rect));
+        }
 
         // Command Palette Overlay (Ctrl+Shift+P)
         if palette.open {
@@ -2220,22 +2270,36 @@ impl Renderer {
         self.last_hivemind_hits.clear();
         if let Some(hm) = hivemind {
             let sh = self.surface_config.height as f32;
+            // Scale with the terminal font, like Hive does in its terminal.
+            let ui = (config.font_size / 12.5).max(0.8);
+            let sbw = hivemind_sidebar_w();
+            let cw = self.cell_w;
+            let ui_family = if self.primary_font_family == "monospace" {
+                Family::Monospace
+            } else {
+                Family::Name(&self.primary_font_family)
+            };
             let sb_top = TAB_BAR_H;
             let sb_rect = Rect {
                 x: 0.0,
                 y: sb_top,
-                w: HIVEMIND_SIDEBAR_W,
+                w: sbw,
                 h: (sh - sb_top).max(1.0),
             };
             // Same glass as a pane: theme background over the accent border
             // colour, which also leaves a 1px border on the right.
             overlay_quads.push(QuadInstance {
                 rect: [sb_rect.x, sb_rect.y, sb_rect.w, sb_rect.h],
+                color: theme.background.to_linear_array(),
+            });
+            // 1px border on the top and right, as separate strips.
+            overlay_quads.push(QuadInstance {
+                rect: [sb_rect.x, sb_rect.y, sb_rect.w, 1.0],
                 color: theme.border_active.to_linear_array(),
             });
             overlay_quads.push(QuadInstance {
-                rect: [sb_rect.x, sb_rect.y + 1.0, sb_rect.w - 1.0, sb_rect.h - 1.0],
-                color: theme.background.to_linear_array(),
+                rect: [sb_rect.x + sb_rect.w - 1.0, sb_rect.y, 1.0, sb_rect.h],
+                color: theme.border_active.to_linear_array(),
             });
             let cursor_row = Rgba { a: 0.45, ..theme.selection };
             let muted = theme.ansi[8];
@@ -2249,10 +2313,10 @@ impl Renderer {
             let fs = &mut self.font_system;
             // Text at (x, y); `right` aligns its end to x instead.
             let mut text = |s: &str, x: f32, y: f32, w: f32, col: Rgba, bold: bool, right: bool| {
-                let size = 12.5;
-                let mut b = Buffer::new(fs, Metrics::new(size, 18.0));
-                b.set_size(fs, Some(w), Some(20.0));
-                let mut attrs = Attrs::new().family(Family::Monospace).color(to_glyphon_color(col));
+                let size = config.font_size;
+                let mut b = Buffer::new(fs, Metrics::new(size, 18.0 * ui));
+                b.set_size(fs, Some(w), Some(20.0 * ui));
+                let mut attrs = Attrs::new().family(ui_family).color(to_glyphon_color(col));
                 if bold {
                     attrs = attrs.weight(Weight::BOLD);
                 }
@@ -2266,9 +2330,9 @@ impl Renderer {
                 overlay_buffers.push((b, x, y, sb_rect));
             };
             let left = 14.0;
-            let inner_w = HIVEMIND_SIDEBAR_W - left - 12.0;
-            let line_h = 19.0;
-            let bottom = sh - 30.0;
+            let inner_w = sbw - left - 12.0;
+            let line_h = 19.0 * ui.round();
+            let bottom = sh - 30.0 * ui;
 
             let mut y = sb_top + 14.0;
             text("SPACES", left, y, inner_w, muted, true, false);
@@ -2280,7 +2344,7 @@ impl Renderer {
                 if y + line_h * 2.0 > spaces_bottom {
                     break;
                 }
-                let rect = Rect { x: 6.0, y: y - 2.0, w: HIVEMIND_SIDEBAR_W - 13.0, h: line_h * 2.0 + 2.0 };
+                let rect = Rect { x: 6.0, y: y - 2.0, w: sbw - 13.0, h: line_h * 2.0 + 2.0 };
                 if sp.chosen {
                     overlay_quads.push(QuadInstance {
                         rect: [rect.x, rect.y, rect.w, rect.h],
@@ -2288,15 +2352,15 @@ impl Renderer {
                     });
                 }
                 self.last_hivemind_hits.push((SidebarHit::Space(sp.id), rect));
-                text(sp.dot, left, y, 20.0, tone_col(sp.tone), false, false);
-                text(&sp.name, left + 20.0, y, inner_w - 44.0, theme.foreground, sp.chosen, false);
+                text(sp.dot, left, y, 20.0 * ui, tone_col(sp.tone), false, false);
+                text(&sp.name, left + 20.0 * ui, y, inner_w - 44.0 * ui, theme.foreground, sp.chosen, false);
                 if sp.count > 0 {
                     text(&sp.count.to_string(), left, y, inner_w, muted, false, true);
                 }
-                text(&sp.branch, left + 20.0, y + line_h, inner_w - 20.0, muted, false, false);
+                text(&sp.branch, left + 20.0 * ui, y + line_h, inner_w - 20.0 * ui, muted, false, false);
                 if !sp.git.is_empty() {
                     // After the branch name, like "main ~4".
-                    let bx = left + 20.0 + (sp.branch.chars().count() as f32 + 1.0) * 7.5;
+                    let bx = left + 20.0 * ui + (sp.branch.chars().count() as f32 + 1.0) * cw;
                     text(&sp.git, bx, y + line_h, (inner_w - bx + left).max(30.0), theme.accent, false, false);
                 }
                 y += line_h * 2.0 + 4.0;
@@ -2306,23 +2370,23 @@ impl Renderer {
                         if y + line_h > spaces_bottom {
                             break;
                         }
-                        let rect = Rect { x: 6.0, y: y - 2.0, w: HIVEMIND_SIDEBAR_W - 13.0, h: line_h + 2.0 };
+                        let rect = Rect { x: 6.0, y: y - 2.0, w: sbw - 13.0, h: line_h + 2.0 };
                         self.last_hivemind_hits.push((SidebarHit::Session(a.id), rect));
                         if a.shown != Shown::No {
                             overlay_quads.push(QuadInstance {
-                                rect: [rect.x + 18.0, rect.y + 2.0, 2.0, line_h - 2.0],
+                                rect: [rect.x + 18.0 * ui, rect.y + 2.0, 2.0, line_h - 2.0],
                                 color: if a.shown == Shown::Focused { theme.accent } else { Rgba { a: 0.5, ..theme.accent } }
                                     .to_linear_array(),
                             });
                         }
-                        text(a.dot, left + 20.0, y, 20.0, tone_col(a.tone), false, false);
+                        text(a.dot, left + 20.0 * ui, y, 20.0 * ui, tone_col(a.tone), false, false);
                         let col = match (a.shown == Shown::Focused, a.alive) {
                             (true, _) => theme.accent,
                             (false, true) => theme.foreground,
                             (false, false) => muted,
                         };
                         let label = if a.worktree { format!("wt {}", a.detail) } else { a.detail.clone() };
-                        text(&label, left + 38.0, y, inner_w - 62.0, col, a.shown == Shown::Focused, false);
+                        text(&label, left + 38.0 * ui, y, inner_w - 62.0 * ui, col, a.shown == Shown::Focused, false);
                         if a.number <= 9 {
                             text(&a.number.to_string(), left, y, inner_w, muted, false, true);
                         }
@@ -2331,13 +2395,13 @@ impl Renderer {
                 }
             }
             if hm.spaces.is_empty() {
-                text("no spaces yet", left + 20.0, y, inner_w, muted, false, false);
+                text("no spaces yet", left + 20.0 * ui, y, inner_w, muted, false, false);
                 y += line_h;
             }
 
             // "+ new" and "menu" on one row, then a rule.
             y += line_h * 0.6;
-            let half = (HIVEMIND_SIDEBAR_W - 12.0) / 2.0;
+            let half = (sbw - 12.0) / 2.0;
             let new_rect = Rect { x: 6.0, y: y - 2.0, w: half, h: line_h + 2.0 };
             let menu_rect = Rect { x: 6.0 + half, y: y - 2.0, w: half, h: line_h + 2.0 };
             text("+ new", left, y, half, theme.accent, false, false);
@@ -2346,7 +2410,7 @@ impl Renderer {
             self.last_hivemind_hits.push((SidebarHit::Menu, menu_rect));
             y += line_h + 6.0;
             overlay_quads.push(QuadInstance {
-                rect: [0.0, y, HIVEMIND_SIDEBAR_W - 1.0, 1.0],
+                rect: [0.0, y, sbw - 1.0, 1.0],
                 color: theme.border_inactive.to_linear_array(),
             });
             y += 12.0;
@@ -2357,14 +2421,14 @@ impl Renderer {
                 y += line_h * 1.6;
             }
             if hm.agents.is_empty() && !hm.tree {
-                text("none: run one in a tab", left + 20.0, y, inner_w, muted, false, false);
+                text("none: run one in a tab", left + 20.0 * ui, y, inner_w, muted, false, false);
                 y += line_h;
             }
             for a in flat_agents {
                 if y + line_h * 2.0 > bottom {
                     break;
                 }
-                let rect = Rect { x: 6.0, y: y - 2.0, w: HIVEMIND_SIDEBAR_W - 13.0, h: line_h * 2.0 + 2.0 };
+                let rect = Rect { x: 6.0, y: y - 2.0, w: sbw - 13.0, h: line_h * 2.0 + 2.0 };
                 self.last_hivemind_hits.push((SidebarHit::Session(a.id), rect));
                 if a.shown != Shown::No {
                     overlay_quads.push(QuadInstance {
@@ -2373,20 +2437,20 @@ impl Renderer {
                             .to_linear_array(),
                     });
                 }
-                text(a.dot, left, y, 20.0, tone_col(a.tone), false, false);
+                text(a.dot, left, y, 20.0 * ui, tone_col(a.tone), false, false);
                 let title_col = match (a.shown == Shown::Focused, a.alive) {
                     (true, _) => theme.accent,
                     (false, true) => theme.foreground,
                     (false, false) => muted,
                 };
-                text(&a.title, left + 20.0, y, inner_w - 44.0, title_col, a.shown == Shown::Focused, false);
+                text(&a.title, left + 20.0 * ui, y, inner_w - 44.0 * ui, title_col, a.shown == Shown::Focused, false);
                 if a.number <= 9 {
                     text(&a.number.to_string(), left, y, inner_w, muted, false, true);
                 }
-                let mut x2 = left + 20.0;
+                let mut x2 = left + 20.0 * ui;
                 if a.worktree {
-                    text("wt", x2, y + line_h, 24.0, Rgba { a: 0.7, ..theme.accent }, false, false);
-                    x2 += 22.5;
+                    text("wt", x2, y + line_h, 24.0 * ui, Rgba { a: 0.7, ..theme.accent }, false, false);
+                    x2 += 22.5 * ui;
                 }
                 text(&a.detail, x2, y + line_h, inner_w - (x2 - left), muted, false, false);
                 y += line_h * 2.0 + 4.0;
@@ -2401,7 +2465,7 @@ impl Renderer {
                     if y + line_h > bottom {
                         break;
                     }
-                    let row_rect = Rect { x: 6.0, y: y - 2.0, w: HIVEMIND_SIDEBAR_W - 13.0, h: line_h + 2.0 };
+                    let row_rect = Rect { x: 6.0, y: y - 2.0, w: sbw - 13.0, h: line_h + 2.0 };
                     self.last_hivemind_agent_rects.push((agent.tab_idx, agent.pane_id, row_rect));
                     if agent.focused {
                         overlay_quads.push(QuadInstance {
@@ -2420,8 +2484,8 @@ impl Renderer {
                     } else {
                         agent.kind.label()
                     };
-                    text(agent.status.glyph(), left, y, 20.0, st_col, false, false);
-                    text(name, left + 20.0, y, inner_w - 20.0, theme.foreground, false, false);
+                    text(agent.status.glyph(), left, y, 20.0 * ui, st_col, false, false);
+                    text(name, left + 20.0 * ui, y, inner_w - 20.0 * ui, theme.foreground, false, false);
                     y += line_h + 3.0;
                 }
             }
@@ -2430,14 +2494,14 @@ impl Renderer {
             let msg = hm.error.unwrap_or(hm.status_line);
             if !msg.is_empty() {
                 overlay_quads.push(QuadInstance {
-                    rect: [0.0, sh - 26.0, HIVEMIND_SIDEBAR_W - 1.0, 1.0],
+                    rect: [0.0, sh - 26.0 * ui, sbw - 1.0, 1.0],
                     color: theme.border_inactive.to_linear_array(),
                 });
                 text(
                     msg,
                     left - 4.0,
-                    sh - 21.0,
-                    HIVEMIND_SIDEBAR_W - left - 4.0,
+                    sh - 21.0 * ui,
+                    sbw - left - 4.0,
                     if hm.error.is_some() { theme.ansi[1] } else { muted },
                     false,
                     false,
@@ -2485,14 +2549,7 @@ impl Renderer {
                 } else {
                     theme.border_inactive
                 };
-                overlay_quads.push(QuadInstance {
-                    rect: [cx - 1.5, cy - 1.5, card_w + 3.0, card_h + 3.0],
-                    color: border.to_linear_array(),
-                });
-                overlay_quads.push(QuadInstance {
-                    rect: [cx, cy, card_w, card_h],
-                    color: theme.background.to_linear_array(),
-                });
+                push_framed(&mut overlay_quads, [cx - 1.5, cy - 1.5, card_w + 3.0, card_h + 3.0], 1.5, border, theme.background);
 
                 let dot = match card.status {
                     BlockStatus::Prompting => theme.accent,
@@ -2960,7 +3017,7 @@ impl Renderer {
     ) {
         let sw = self.surface_config.width as f32;
         let sh = self.surface_config.height as f32;
-        let left = if sidebar { HIVEMIND_SIDEBAR_W } else { 0.0 };
+        let left = if sidebar { hivemind_sidebar_w() } else { 0.0 };
         let a = sp.alpha.clamp(0.0, 1.0);
         // Fills most of the terminal area; pops in slightly larger, then settles.
         let avail_w = (sw - left - 32.0).max(200.0);
@@ -2981,10 +3038,9 @@ impl Renderer {
         let fade = |c: Rgba| Rgba { a: c.a * a, ..c };
 
         // Backdrop with a glowing border that breathes.
-        let glow = 0.55 + 0.45 * (sp.t * 3.0).sin();
         quads.push(QuadInstance {
             rect: [bx - 3.0, by - 3.0, box_w + 6.0, box_h + 6.0],
-            color: fade(mix(honey, theme.accent, glow)).to_linear_array(),
+            color: fade(honey).to_linear_array(),
         });
         quads.push(QuadInstance {
             rect: [bx, by, box_w, box_h],
@@ -3017,13 +3073,12 @@ impl Renderer {
                 .enumerate()
                 .map(|(i, ch)| {
                     let cell = (i / 2) as f32 + row as f32 * 17.0 + if flip { 101.0 } else { 0.0 };
-                    let beat = (sp.t * 2.2).floor();
-                    let lit = splash_hash(cell * 12.9 + beat * 7.7) > 0.72;
-                    let wave = 0.5 + 0.5 * (sp.t * 4.0 - i as f32 * 0.25).sin();
+                    // Fixed pattern and fixed colours: no time-based shifting.
+                    let lit = splash_hash(cell * 12.9) > 0.72;
                     let col = if lit {
-                        mix(amber, honey, wave)
+                        if splash_hash(cell * 3.1) > 0.5 { honey } else { amber }
                     } else {
-                        mix(theme.ansi[8], theme.accent, 0.15 * wave)
+                        theme.ansi[8]
                     };
                     (ch.iter().collect::<String>(), col)
                 })
@@ -3061,9 +3116,14 @@ impl Renderer {
                 .chunks(2)
                 .enumerate()
                 .map(|(i, ch)| {
-                    let phase = sp.t * 3.2 - (i * 2 + row) as f32 * 0.09;
-                    let k = 0.5 + 0.5 * phase.sin();
-                    let col = if row >= 4 { mix(amber, theme.accent, k * 0.6) } else { mix(honey, theme.accent, k) };
+                    // Static left-to-right gradient: mint -> cyan -> lime -> honey,
+                    // with the base row in tan -> amber. Never animates.
+                    let x = (i * 2) as f32 / chars.len().max(1) as f32;
+                    let col = if row >= 4 {
+                        gradient(&[(0.0, Rgba::from_u8(200, 188, 140, 255)), (0.5, Rgba::from_u8(200, 188, 140, 255)), (0.62, Rgba::from_u8(240, 150, 60, 255)), (1.0, amber)], x)
+                    } else {
+                        gradient(&[(0.0, Rgba::from_u8(180, 240, 170, 255)), (0.28, Rgba::from_u8(110, 250, 255, 255)), (0.45, Rgba::from_u8(140, 250, 220, 255)), (0.6, Rgba::from_u8(200, 235, 150, 255)), (0.8, Rgba::from_u8(255, 214, 70, 255)), (1.0, honey)], x)
+                    };
                     (ch.iter().collect::<String>(), col)
                 })
                 .collect();
@@ -3093,6 +3153,32 @@ impl Renderer {
             y += line_h;
         }
     }
+}
+
+fn gradient(stops: &[(f32, Rgba)], x: f32) -> Rgba {
+    let x = x.clamp(0.0, 1.0);
+    for w in stops.windows(2) {
+        let ((a, ca), (b, cb)) = (w[0], w[1]);
+        if x <= b {
+            let t = if b > a { (x - a) / (b - a) } else { 0.0 };
+            return mix(ca, cb, t);
+        }
+    }
+    stops.last().map(|s| s.1).unwrap_or(Rgba::from_u8(255, 255, 255, 255))
+}
+
+/// A filled box with a border drawn as four edge strips. Never paint the
+/// border as a full rect under a translucent fill: blending happens in linear
+/// light, so even 4% of a bright border shows through and washes dark
+/// backgrounds out.
+fn push_framed(quads: &mut Vec<QuadInstance>, r: [f32; 4], t: f32, border: Rgba, fill: Rgba) {
+    let [x, y, w, h] = r;
+    quads.push(QuadInstance { rect: [x + t, y + t, (w - 2.0 * t).max(0.0), (h - 2.0 * t).max(0.0)], color: fill.to_linear_array() });
+    let b = border.to_linear_array();
+    quads.push(QuadInstance { rect: [x, y, w, t], color: b });
+    quads.push(QuadInstance { rect: [x, y + h - t, w, t], color: b });
+    quads.push(QuadInstance { rect: [x, y + t, t, (h - 2.0 * t).max(0.0)], color: b });
+    quads.push(QuadInstance { rect: [x + w - t, y + t, t, (h - 2.0 * t).max(0.0)], color: b });
 }
 
 fn to_glyphon_color(c: Rgba) -> GlyphonColor {

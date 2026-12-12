@@ -14,6 +14,8 @@ pub struct Tab {
     pub has_activity: bool,
     /// Renamed by the user: terminal title changes no longer rename it.
     pub named: bool,
+    /// The Hive space it was opened in (for tabs with no Hive session).
+    pub space: Option<u64>,
 }
 
 impl Tab {
@@ -26,6 +28,7 @@ impl Tab {
             zoomed_pane: None,
             has_activity: false,
             named: false,
+            space: None,
         }
     }
 

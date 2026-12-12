@@ -10,11 +10,12 @@ use crate::hivemind::{
 };
 use crate::kitty_gfx::ImagePlacement;
 use crate::media::{Osc999Action, VideoPlayer, VIDEO_IMAGE_ID};
+use crate::web_view::WebView;
 use crate::palette::{CommandPalette, PaletteAction};
 use crate::pane::{find_neighbor_pane, FocusDir, PaneId, Rect, SplitDir, Tab};
 use crate::renderer::{
     HivemindView, MenuView, OverviewCard, SidebarHit, SplashView, PaneRenderInput, PhysicsCursor, PostUniforms, Renderer, TabBarItem,
-    HEADER_H, HIVEMIND_SIDEBAR_W, TAB_BAR_H,
+    HEADER_H, TAB_BAR_H,
 };
 use crate::search::SearchOverlay;
 use crate::smart_install::{
@@ -67,6 +68,7 @@ pub struct App {
     theme: Theme,
     working_dir: Option<PathBuf>,
     initial_cmd: Option<Vec<String>>,
+    app_id: Option<String>,
     attach_session: Option<String>,
     // `renderer` must drop before `window` so `wgpu::Surface` is destroyed before the Wayland window.
     renderer: Option<Renderer>,
@@ -84,10 +86,17 @@ pub struct App {
     editor: SteezyEditor,
     browser: SteezyBrowser,
     video_players: HashMap<PaneId, VideoPlayer>,
+    web_views: HashMap<PaneId, (WebView, u64)>,
     initial_play: Option<String>,
     standalone_editor: bool,
     overview_open: bool,
     hivemind_open: bool,
+    /// Tab the browser belongs to; it only shows on that tab.
+    browser_tab: Option<u64>,
+    /// Browser hidden because you switched away from its tab.
+    browser_parked: bool,
+    /// Your theme while Hivemind shows Hive's look; restored when Hivemind closes.
+    theme_before_hive: Option<Theme>,
     context_menu: Option<ContextMenu>,
     /// When the "welcome to the hivemind" splash appeared.
     hive_splash: Option<Instant>,
@@ -113,6 +122,9 @@ pub struct App {
     modifiers: ModifiersState,
     cursor_pos_px: (f64, f64),
     mouse_selecting: bool,
+    /// Button held down while an app has mouse reporting on (for drags).
+    mouse_report_btn: Option<u8>,
+    last_mouse_cell: Option<(usize, usize)>,
 
     // Animation & reactive shader state
     start_time: Instant,
@@ -142,6 +154,7 @@ impl App {
         config: Config,
         working_dir: Option<PathBuf>,
         initial_cmd: Option<Vec<String>>,
+        app_id: Option<String>,
         attach_session: Option<String>,
         edit_file: Option<PathBuf>,
         edit_scratch: bool,
@@ -157,7 +170,10 @@ impl App {
         } else if edit_scratch {
             editor.open_scratch();
         }
-        let hivemind_at_start = config.hivemind;
+        let hivemind_at_start = config.hivemind
+            && initial_cmd.is_none()
+            && attach_session.is_none()
+            && !standalone_editor;
         let hive_at_start = hivemind_at_start.then(|| HiveLink::start(proxy.clone()));
         let mut browser = SteezyBrowser::new();
         if let Some(ref url) = browse_url {
@@ -166,9 +182,10 @@ impl App {
         Self {
             proxy,
             config,
-            theme,
+            theme: if hivemind_at_start { Theme::hivemind() } else { theme.clone() },
             working_dir,
             initial_cmd,
+            app_id,
             attach_session,
             window: None,
             renderer: None,
@@ -183,12 +200,16 @@ impl App {
             editor,
             browser,
             video_players: HashMap::new(),
+            web_views: HashMap::new(),
             initial_play: play_video,
             standalone_editor,
             overview_open: false,
             hivemind_open: hivemind_at_start,
+            browser_tab: None,
+            browser_parked: false,
+            theme_before_hive: hivemind_at_start.then(|| theme.clone()),
             context_menu: None,
-            hive_splash: hivemind_at_start.then(Instant::now),
+            hive_splash: None,
             hive: hive_at_start,
             shown_space: None,
             hive_done: std::collections::HashSet::new(),
@@ -203,6 +224,8 @@ impl App {
             modifiers: ModifiersState::empty(),
             cursor_pos_px: (0.0, 0.0),
             mouse_selecting: false,
+            mouse_report_btn: None,
+            last_mouse_cell: None,
             start_time: now,
             last_frame: now,
             last_activity: now,
@@ -281,15 +304,36 @@ impl App {
         self.show_toast("Layout: 2x2 Quad Grid");
     }
 
+    /// Switch to Hive's look once; you can still pick another theme inside Hivemind.
+    fn enter_hive_theme(&mut self) {
+        if self.theme_before_hive.is_none() {
+            let prev = std::mem::replace(&mut self.theme, Theme::hivemind());
+            self.theme_before_hive = Some(prev);
+        }
+    }
+
+    /// Apply a theme loaded from config/Omarchy without knocking Hivemind's look off.
+    fn apply_base_theme(&mut self, t: Theme) {
+        if self.hivemind_open && self.theme_before_hive.is_some() {
+            self.theme_before_hive = Some(t);
+        } else {
+            self.theme = t;
+        }
+    }
+
     fn toggle_hivemind(&mut self) {
         self.hivemind_open = !self.hivemind_open;
         if self.hivemind_open {
             self.ensure_hive();
-            self.hive_splash = Some(Instant::now());
+            self.enter_hive_theme();
+            self.hive_splash = None;
             self.success_pulse = 1.0;
             self.fx_pulse = 1.0;
         } else {
             self.hive_splash = None;
+            if let Some(t) = self.theme_before_hive.take() {
+                self.theme = t;
+            }
         }
         self.config.hivemind = self.hivemind_open;
         self.config.save();
@@ -494,10 +538,13 @@ impl App {
     /// The Hive space a tab belongs to: that of its first Hive pane.
     fn tab_space(&self, idx: usize) -> Option<u64> {
         let h = self.hive.as_ref()?;
+        let tab = self.tabs.get(idx)?;
         let mut ids = Vec::new();
-        self.tabs.get(idx)?.split_tree.pane_ids(&mut ids);
-        let sid = ids.iter().find_map(|p| h.session_of(*p))?;
-        h.with_state(|s| s.sessions.get(&sid).map(|i| i.workspace))
+        tab.split_tree.pane_ids(&mut ids);
+        ids.iter()
+            .find_map(|p| h.session_of(*p))
+            .and_then(|sid| h.with_state(|s| s.sessions.get(&sid).map(|i| i.workspace)))
+            .or(tab.space)
     }
 
     /// Tabs the tab bar shows: in Hivemind, the shown space's tabs plus
@@ -924,6 +971,17 @@ impl App {
         self.switch_space(spaces[i]);
     }
 
+    /// The session numbered `n` in the AGENTS panel (Alt+N focuses it).
+    fn agent_by_number(&self, n: usize) -> Option<u64> {
+        let h = self.hive.as_ref()?;
+        h.with_state(|st| {
+            let mut spaces = build_space_rows(&st.workspaces, &st.sessions, &st.git, &self.hive_done, None);
+            let mut agents = build_agent_rows(&st.workspaces, &st.sessions, &self.hive_done, |_| Shown::No);
+            crate::hivemind::apply_space_order(&st.workspaces, &self.space_order, &mut spaces, &mut agents);
+            agents.iter().find(|a| a.number == n).map(|a| a.id)
+        })
+    }
+
     /// Alt+←/→: the previous or next tab in this space.
     fn step_tab(&mut self, delta: isize) {
         let tabs = self.visible_tabs();
@@ -1011,7 +1069,7 @@ impl App {
             ("Ctrl+Shift+P", "Command palette: every action, including all of Hive's"),
             ("Alt+↑ / Alt+↓", "Previous / next space"),
             ("Alt+← / Alt+→", "Previous / next tab"),
-            ("Alt+1…9", "Tab by number"),
+            ("Alt+1…9", "Agent by number (tab outside Hivemind)"),
             ("Ctrl+Shift+A", "Take control of a session another window controls"),
             ("Ctrl+Shift+T", "New tab"),
             ("Right-click a space", "Open, new terminal, rename, move, close"),
@@ -1155,6 +1213,146 @@ impl App {
         }
     }
 
+    /// Keeps the browser on the tab it was opened in: hides it on other
+    /// tabs (new ones included) and brings it back on its own tab.
+    fn sync_browser_tab(&mut self) {
+        let Some(cur) = self.tabs.get(self.active_tab).map(|t| t.id) else {
+            return;
+        };
+        if self.browser.open {
+            match self.browser_tab {
+                Some(t) if t != cur && !self.browser_parked => {
+                    self.browser.open = false;
+                    self.browser.editing_url = false;
+                    self.browser_parked = true;
+                }
+                _ => {
+                    self.browser_tab = Some(cur);
+                    self.browser_parked = false;
+                }
+            }
+        } else if self.browser_parked {
+            if self.browser_tab == Some(cur) {
+                self.browser.open = true;
+                self.browser_parked = false;
+            }
+        } else {
+            self.browser_tab = None;
+        }
+    }
+
+    fn sync_web_views(&mut self) {
+        let mut updates: Vec<(PaneId, crate::web_view::WebFrame, String)> = Vec::new();
+        for (&id, (wv, last_seq)) in self.web_views.iter_mut() {
+            if let Some(frame) = wv.current_frame() {
+                if frame.seq != *last_seq {
+                    *last_seq = frame.seq;
+                    updates.push((id, frame, wv.current_url()));
+                }
+            }
+        }
+        for (id, frame, url) in updates {
+            if let Some(pane) = self.panes.get_mut(&id) {
+                if !url.is_empty() {
+                    pane.title = url;
+                }
+                let img = crate::kitty_gfx::DecodedImage {
+                    id: VIDEO_IMAGE_ID,
+                    width: frame.width,
+                    height: frame.height,
+                    rgba: (*frame.rgba).clone(),
+                };
+                pane.kitty_images.images.insert(VIDEO_IMAGE_ID, img);
+                if !pane
+                    .kitty_images
+                    .placements
+                    .iter()
+                    .any(|p| p.image_id == VIDEO_IMAGE_ID)
+                {
+                    pane.kitty_images.placements.push(ImagePlacement {
+                        image_id: VIDEO_IMAGE_ID,
+                        col: 0,
+                        row: 0,
+                        cols: pane.size.cols,
+                        rows: pane.size.rows,
+                    });
+                }
+            }
+        }
+        // Clean up web_views for closed panes.
+        self.web_views.retain(|id, _| self.panes.contains_key(id));
+    }
+
+    /// Opens a crisp offscreen Chromium browser tab (or falls back to Carbonyl).
+    fn open_web_tab(&mut self, url: Option<&str>) -> bool {
+        let Some(renderer) = self.renderer.as_ref() else {
+            return false;
+        };
+        let target = url
+            .map(crate::browser::normalize_url_or_search)
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| crate::browser::WEB_HOME.to_string());
+        let area = self.content_area();
+        let pad = self.config.padding_px * 2.0;
+        let cols = ((area.w - pad) / renderer.cell_w).floor().max(10.0) as usize;
+        let rows = ((area.h - pad) / renderer.cell_h).floor().max(4.0) as usize;
+        let px_w = (area.w - pad).max(320.0) as u32;
+        let px_h = (area.h - pad).max(240.0) as u32;
+
+        if let Some(wv) = WebView::spawn(&target, px_w, px_h, self.proxy.clone()) {
+            let pane_id = PaneId(self.next_pane_id);
+            self.next_pane_id += 1;
+            let tab_id = self.next_tab_id;
+            self.next_tab_id += 1;
+            let cmd = vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "while :; do sleep 3600; done".to_string(),
+            ];
+            if let Ok(mut pane) = self.spawn_pane_with_banner(pane_id, cols, rows, Some(&cmd)) {
+                pane.title = target;
+                self.panes.insert(pane_id, pane);
+                self.web_views.insert(pane_id, (wv, 0));
+                self.tabs.push(Tab::new(tab_id, pane_id));
+                self.active_tab = self.tabs.len() - 1;
+                self.relayout_active_tab();
+                self.request_redraw();
+                return true;
+            }
+        }
+
+        let Some(bin) = crate::browser::carbonyl_path() else {
+            return false;
+        };
+        let pane_id = PaneId(self.next_pane_id);
+        self.next_pane_id += 1;
+        let tab_id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let cmd = vec![bin, target];
+        match self.spawn_pane_with_banner(pane_id, cols, rows, Some(&cmd)) {
+            Ok(pane) => {
+                self.panes.insert(pane_id, pane);
+                self.tabs.push(Tab::new(tab_id, pane_id));
+                self.active_tab = self.tabs.len() - 1;
+                self.relayout_active_tab();
+                self.request_redraw();
+                true
+            }
+            Err(e) => {
+                log::error!("Failed to start carbonyl: {e}");
+                false
+            }
+        }
+    }
+
+    /// Ctrl+Shift+G: a real browser tab, or the built-in text reader when
+    /// Carbonyl isn't installed (or the reader is already showing).
+    fn open_browser(&mut self) {
+        if self.browser.open || !self.open_web_tab(None) {
+            self.toggle_browser();
+        }
+    }
+
     fn toggle_browser(&mut self) {
         if self.browser.open {
             self.browser.open = false;
@@ -1188,6 +1386,19 @@ impl App {
                 .retain(|p| p.image_id != VIDEO_IMAGE_ID);
         }
         self.request_redraw();
+    }
+
+    /// App shortcuts (Ctrl+Shift+T new tab, tab switching...) still work
+    /// over the browser; it only keeps the Ctrl+Shift keys it uses itself.
+    fn browser_passthrough(&self, event: &winit::event::KeyEvent) -> bool {
+        let m = self.modifiers;
+        if m.control_key() && m.shift_key() {
+            return !matches!(
+                event.physical_key,
+                PhysicalKey::Code(KeyCode::KeyP | KeyCode::KeyS | KeyCode::KeyG)
+            );
+        }
+        m.control_key() && matches!(event.logical_key, Key::Named(NamedKey::Tab))
     }
 
     fn handle_browser_key(&mut self, event: &winit::event::KeyEvent) {
@@ -1247,39 +1458,37 @@ impl App {
             return;
         }
 
-        let max_scroll = self.browser.lines.len().saturating_sub(1);
+        let page = self.browser.view_rows.saturating_sub(2).max(1) as isize;
+        let proxy = self.proxy.clone();
         match &event.logical_key {
             Key::Named(NamedKey::Escape) => {
-                self.browser.open = false;
+                if self.browser.link_jump_buf.is_empty() {
+                    self.browser.open = false;
+                } else {
+                    self.browser.link_jump_buf.clear();
+                }
             }
-            Key::Named(NamedKey::ArrowDown) => {
-                self.browser.scroll = self.browser.scroll.saturating_add(1).min(max_scroll);
-            }
-            Key::Named(NamedKey::ArrowUp) => {
-                self.browser.scroll = self.browser.scroll.saturating_sub(1);
-            }
+            Key::Named(NamedKey::ArrowDown) => self.browser.scroll_by(1),
+            Key::Named(NamedKey::ArrowUp) => self.browser.scroll_by(-1),
             Key::Named(NamedKey::PageDown) | Key::Named(NamedKey::Space) => {
-                self.browser.scroll = self.browser.scroll.saturating_add(15).min(max_scroll);
+                self.browser.scroll_by(if shift { -page } else { page })
             }
-            Key::Named(NamedKey::PageUp) => {
-                self.browser.scroll = self.browser.scroll.saturating_sub(15);
-            }
-            Key::Named(NamedKey::ArrowLeft) => {
-                self.browser.back(self.proxy.clone());
-            }
+            Key::Named(NamedKey::PageUp) => self.browser.scroll_by(-page),
+            Key::Named(NamedKey::Home) => self.browser.scroll_to_top(),
+            Key::Named(NamedKey::End) => self.browser.scroll_to_bottom(),
+            Key::Named(NamedKey::ArrowLeft) => self.browser.back(proxy),
+            Key::Named(NamedKey::ArrowRight) => self.browser.go_forward(proxy),
             Key::Named(NamedKey::Backspace) => {
-                self.browser.link_jump_buf.pop();
+                if self.browser.link_jump_buf.pop().is_none() {
+                    self.browser.back(proxy);
+                }
             }
             Key::Named(NamedKey::Enter) => {
                 if let Ok(idx) = self.browser.link_jump_buf.parse::<usize>() {
-                    if let Some(href) = self
-                        .browser
-                        .links
-                        .iter()
-                        .find(|l| l.index == idx)
-                        .map(|l| l.href.clone())
-                    {
-                        self.browser.navigate(&href, self.proxy.clone());
+                    if let Some(href) = self.browser.link_href(idx) {
+                        self.browser.navigate(&href, proxy);
+                    } else {
+                        self.show_toast(format!("No link #{idx}"));
                     }
                 }
                 self.browser.link_jump_buf.clear();
@@ -1291,18 +1500,19 @@ impl App {
                     } else {
                         match ch {
                             'q' => self.browser.open = false,
-                            'j' => {
-                                self.browser.scroll =
-                                    self.browser.scroll.saturating_add(1).min(max_scroll);
-                            }
-                            'k' => {
-                                self.browser.scroll = self.browser.scroll.saturating_sub(1);
-                            }
-                            'b' => self.browser.back(self.proxy.clone()),
-                            'r' => {
+                            'j' => self.browser.scroll_by(1),
+                            'k' => self.browser.scroll_by(-1),
+                            'd' => self.browser.scroll_by(page / 2),
+                            'u' => self.browser.scroll_by(-page / 2),
+                            'G' => self.browser.scroll_to_bottom(),
+                            'b' | 'H' => self.browser.back(proxy),
+                            'f' | 'L' => self.browser.go_forward(proxy),
+                            'r' => self.browser.reload(proxy),
+                            'o' => {
                                 let url = self.browser.current_url.clone();
                                 if !url.is_empty() {
-                                    self.browser.navigate(&url, self.proxy.clone());
+                                    let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+                                    self.show_toast("Opened in system browser");
                                 }
                             }
                             'g' | '/' => {
@@ -1370,13 +1580,72 @@ impl App {
         self.request_redraw();
     }
 
+    /// The pane under (px, py) in the active tab and the 1-based cell there.
+    fn pane_cell_at(&self, px: f32, py: f32, clamp_to: Option<PaneId>) -> Option<(PaneId, usize, usize)> {
+        let r = self.renderer.as_ref()?;
+        let mut layouts = Vec::new();
+        self.tabs
+            .get(self.active_tab)?
+            .split_tree
+            .collect_layouts(self.content_area(), 4.0, &mut layouts);
+        let (id, rect) = match clamp_to {
+            Some(want) => layouts.into_iter().find(|(id, _)| *id == want)?,
+            None => layouts.into_iter().find(|(_, rect)| rect.contains(px, py))?,
+        };
+        let pad = self.config.padding_px;
+        let cols = ((rect.w - pad * 2.0) / r.cell_w).floor().max(1.0);
+        let rows = ((rect.h - pad * 2.0) / r.cell_h).floor().max(1.0);
+        let col = ((px - rect.x - pad) / r.cell_w).floor().clamp(0.0, cols - 1.0) as usize + 1;
+        let row = ((py - rect.y - pad) / r.cell_h).floor().clamp(0.0, rows - 1.0) as usize + 1;
+        Some((id, col, row))
+    }
+
+    /// Whether the mouse should go to the app in the terminal (it turned on
+    /// mouse reporting, no steezy overlay is up, Shift isn't held for selecting).
+    fn mouse_goes_to_app(&self, pane: PaneId) -> bool {
+        if self.modifiers.shift_key()
+            || self.browser.open
+            || self.editor.open
+            || self.palette.open
+            || self.search.open
+            || self.smart_install.open
+            || self.context_menu.is_some()
+            || self.overview_open
+        {
+            return false;
+        }
+        self.panes
+            .get(&pane)
+            .is_some_and(|p| p.term.lock().mode().intersects(TermMode::MOUSE_MODE))
+    }
+
+    /// Sends one mouse event to the app in `pane` (SGR or legacy X10 encoding).
+    fn send_mouse_report(&self, pane: PaneId, mut code: u8, col: usize, row: usize, release: bool) {
+        let Some(p) = self.panes.get(&pane) else { return };
+        if self.modifiers.alt_key() {
+            code += 8;
+        }
+        if self.modifiers.control_key() {
+            code += 16;
+        }
+        let sgr = p.term.lock().mode().contains(TermMode::SGR_MOUSE);
+        let bytes = if sgr {
+            format!("\x1b[<{};{};{}{}", code, col, row, if release { 'm' } else { 'M' }).into_bytes()
+        } else {
+            let b = if release { 3 + (code & !3) } else { code };
+            let enc = |v: usize| (32 + v.min(223)) as u8;
+            vec![0x1b, b'[', b'M', 32 + b, enc(col), enc(row)]
+        };
+        p.send_bytes(bytes);
+    }
+
     fn focused_pane(&self) -> PaneId {
         self.tabs[self.active_tab].focused_pane
     }
 
     fn content_area(&self) -> Rect {
         let left = if self.hivemind_open {
-            HIVEMIND_SIDEBAR_W
+            crate::renderer::hivemind_sidebar_w()
         } else {
             0.0
         };
@@ -1501,7 +1770,11 @@ impl App {
         match self.make_pane(pane_id, cols, rows, launch) {
             Ok(pane) => {
                 self.panes.insert(pane_id, pane);
-                self.tabs.push(Tab::new(tab_id, pane_id));
+                let mut tab = Tab::new(tab_id, pane_id);
+                if self.hivemind_open {
+                    tab.space = self.shown_space.or_else(|| self.current_space());
+                }
+                self.tabs.push(tab);
                 self.active_tab = self.tabs.len() - 1;
                 self.relayout_active_tab();
             }
@@ -1735,7 +2008,7 @@ impl App {
             } else {
                 items.push(("New tab", MenuAction::NewTab));
             }
-        } else if self.hivemind_open && px <= HIVEMIND_SIDEBAR_W {
+        } else if self.hivemind_open && px <= crate::renderer::hivemind_sidebar_w() {
             match r
                 .last_hivemind_hits
                 .iter()
@@ -1869,7 +2142,7 @@ impl App {
                 }
             }
             PaletteAction::ToggleBrowser => {
-                self.toggle_browser();
+                self.open_browser();
             }
             PaletteAction::StopVideo => {
                 let id = self.focused_pane();
@@ -1935,6 +2208,8 @@ impl App {
             PaletteAction::SetTheme(name) => {
                 self.config.theme = name.to_string();
                 self.theme = Theme::by_name(name);
+                // An explicit pick inside Hivemind sticks after closing it.
+                self.theme_before_hive = None;
                 self.config.save();
                 self.show_toast(format!("Theme: {name}"));
             }
@@ -2250,7 +2525,11 @@ impl App {
                     _ => None,
                 };
                 if let Some(i) = idx {
-                    if let Some(&tab) = self.visible_tabs().get(i) {
+                    if self.hivemind_open {
+                        if let Some(id) = self.agent_by_number(i + 1) {
+                            self.open_hive_session(id);
+                        }
+                    } else if let Some(&tab) = self.visible_tabs().get(i) {
                         self.select_tab(tab);
                     }
                     self.request_redraw();
@@ -2331,7 +2610,7 @@ impl App {
                         return;
                     }
                     KeyCode::KeyG => {
-                        self.toggle_browser();
+                        self.open_browser();
                         return;
                     }
                     KeyCode::Equal => {
@@ -2512,8 +2791,15 @@ impl ApplicationHandler<AppEvent> for App {
             return;
         }
         let mut attrs = WindowAttributes::default()
-            .with_title("steezy")
+            .with_title(self.app_id.as_deref().unwrap_or("steezy"))
             .with_inner_size(winit::dpi::LogicalSize::new(1220.0, 780.0));
+        #[cfg(target_os = "linux")]
+        {
+            // Without a class, Hyprland/Omarchy window rules can't match us.
+            use winit::platform::wayland::WindowAttributesExtWayland;
+            let app_id = self.app_id.as_deref().unwrap_or("steezy");
+            attrs = attrs.with_name(app_id, app_id);
+        }
         if let Some(icon) = load_window_icon() {
             attrs = attrs.with_window_icon(Some(icon));
         }
@@ -2602,7 +2888,9 @@ impl ApplicationHandler<AppEvent> for App {
                     self.stop_video_for_pane(id);
                 }
                 Osc999Action::Browse(url) => {
-                    self.browser.navigate(&url, self.proxy.clone());
+                    if !self.open_web_tab(Some(&url)) {
+                        self.browser.navigate(&url, self.proxy.clone());
+                    }
                     self.request_redraw();
                 }
             },
@@ -2632,8 +2920,8 @@ impl ApplicationHandler<AppEvent> for App {
                     self.request_redraw();
                 }
             }
-            AppEvent::BrowserLoaded(url, lines, links) => {
-                self.browser.apply_loaded(url, lines, links);
+            AppEvent::BrowserLoaded(url, page) => {
+                self.browser.apply_loaded(url, page);
                 self.request_redraw();
             }
             AppEvent::OscExtra(id, extra) => {
@@ -2757,6 +3045,7 @@ impl ApplicationHandler<AppEvent> for App {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
+        self.sync_browser_tab();
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
@@ -2793,7 +3082,7 @@ impl ApplicationHandler<AppEvent> for App {
                         self.handle_search_key(&event);
                     } else if self.smart_install.open {
                         self.handle_smart_install_key(&event);
-                    } else if self.browser.open {
+                    } else if self.browser.open && !self.browser_passthrough(&event) {
                         self.handle_browser_key(&event);
                     } else if self.editor.open {
                         let ctrl = self.modifiers.control_key();
@@ -2879,6 +3168,29 @@ impl ApplicationHandler<AppEvent> for App {
                 {
                     self.request_redraw();
                 }
+                // Drags and motion for apps that asked for them.
+                {
+                    let id = self.focused_pane();
+                    let (px, py) = (position.x as f32, position.y as f32);
+                    let mode = self.panes.get(&id).map(|p| *p.term.lock().mode());
+                    if let Some(mode) = mode {
+                        let want = match self.mouse_report_btn {
+                            Some(b) if mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) => Some(32 + b),
+                            None if mode.contains(TermMode::MOUSE_MOTION) && py > TAB_BAR_H => Some(35),
+                            _ => None,
+                        };
+                        if let Some(code) = want {
+                            if self.mouse_goes_to_app(id) || self.mouse_report_btn.is_some() {
+                                if let Some((id, col, row)) = self.pane_cell_at(px, py, Some(id)) {
+                                    if self.last_mouse_cell != Some((col, row)) {
+                                        self.last_mouse_cell = Some((col, row));
+                                        self.send_mouse_report(id, code, col, row, false);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 if let Some((path, dir, rect)) = self.dragging_divider.clone() {
                     let ratio = match dir {
                         SplitDir::Horizontal => (position.x as f32 - rect.x) / rect.w.max(1.0),
@@ -2919,6 +3231,39 @@ impl ApplicationHandler<AppEvent> for App {
                     self.request_redraw();
                     return;
                 }
+                // Apps with mouse reporting (Carbonyl, vim, htop...) get clicks.
+                {
+                    let px = self.cursor_pos_px.0 as f32;
+                    let py = self.cursor_pos_px.1 as f32;
+                    let in_chrome = py <= TAB_BAR_H
+                        || (self.hivemind_open && px <= crate::renderer::hivemind_sidebar_w());
+                    let code = match button {
+                        MouseButton::Left => Some(0u8),
+                        MouseButton::Middle => Some(1),
+                        MouseButton::Right => Some(2),
+                        _ => None,
+                    };
+                    if let Some(code) = code {
+                        if state == ElementState::Pressed && !in_chrome {
+                            if let Some((id, col, row)) = self.pane_cell_at(px, py, None) {
+                                if self.mouse_goes_to_app(id) {
+                                    self.tabs[self.active_tab].focused_pane = id;
+                                    self.send_mouse_report(id, code, col, row, false);
+                                    self.mouse_report_btn = Some(code);
+                                    self.request_redraw();
+                                    return;
+                                }
+                            }
+                        } else if state == ElementState::Released && self.mouse_report_btn.is_some() {
+                            self.mouse_report_btn = None;
+                            let id = self.focused_pane();
+                            if let Some((id, col, row)) = self.pane_cell_at(px, py, Some(id)) {
+                                self.send_mouse_report(id, code, col, row, true);
+                            }
+                            return;
+                        }
+                    }
+                }
                 // An open menu takes the next click: run an item, or dismiss.
                 if self.context_menu.is_some() && state == ElementState::Pressed {
                     let px = self.cursor_pos_px.0 as f32;
@@ -2945,7 +3290,7 @@ impl ApplicationHandler<AppEvent> for App {
                     let px = self.cursor_pos_px.0 as f32;
                     let py = self.cursor_pos_px.1 as f32;
                     let in_chrome = py <= TAB_BAR_H
-                        || (self.hivemind_open && px <= HIVEMIND_SIDEBAR_W);
+                        || (self.hivemind_open && px <= crate::renderer::hivemind_sidebar_w());
                     // In a terminal, apps with mouse reporting get the click.
                     let mouse_app = self
                         .panes
@@ -2983,13 +3328,7 @@ impl ApplicationHandler<AppEvent> for App {
                                 r.last_browser_link_rects
                                     .iter()
                                     .find(|(_, rect)| rect.contains(px, py))
-                                    .and_then(|(idx, _)| {
-                                        self.browser
-                                            .links
-                                            .iter()
-                                            .find(|l| l.index == *idx)
-                                            .map(|l| l.href.clone())
-                                    })
+                                    .and_then(|(idx, _)| self.browser.link_href(*idx))
                             });
                             if let Some(href) = link_href {
                                 self.browser.navigate(&href, self.proxy.clone());
@@ -3046,7 +3385,7 @@ impl ApplicationHandler<AppEvent> for App {
                         }
 
                         // Clickable Hivemind sidebar items
-                        if self.hivemind_open && px <= HIVEMIND_SIDEBAR_W && py > TAB_BAR_H {
+                        if self.hivemind_open && px <= crate::renderer::hivemind_sidebar_w() && py > TAB_BAR_H {
                             let agent_hit = self.renderer.as_ref().and_then(|r| {
                                 r.last_hivemind_agent_rects
                                     .iter()
@@ -3133,17 +3472,17 @@ impl ApplicationHandler<AppEvent> for App {
                 };
                 if lines != 0 {
                     if self.browser.open {
-                        if lines > 0 {
-                            self.browser.scroll = self.browser.scroll.saturating_sub(lines as usize);
-                        } else {
-                            let max_scroll = self.browser.lines.len().saturating_sub(1);
-                            self.browser.scroll = self
-                                .browser
-                                .scroll
-                                .saturating_add((-lines) as usize)
-                                .min(max_scroll);
-                        }
+                        self.browser.scroll_by(-(lines as isize));
                         self.request_redraw();
+                    } else if let Some((id, col, row)) = {
+                        let (px, py) = (self.cursor_pos_px.0 as f32, self.cursor_pos_px.1 as f32);
+                        self.pane_cell_at(px, py, None).filter(|(id, _, _)| self.mouse_goes_to_app(*id))
+                    } {
+                        // Wheel goes to the app: one event per notch.
+                        let code = if lines > 0 { 64 } else { 65 };
+                        for _ in 0..(lines.unsigned_abs() / 3).max(1) {
+                            self.send_mouse_report(id, code, col, row, false);
+                        }
                     } else if let Some(pane) = self.panes.get(&self.focused_pane()) {
                         pane.scroll_lines(lines);
                         self.request_redraw();
@@ -3159,6 +3498,8 @@ impl ApplicationHandler<AppEvent> for App {
                 }
             }
             WindowEvent::RedrawRequested => {
+                self.sync_browser_tab();
+                self.sync_web_views();
                 let now = Instant::now();
                 let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.05);
                 self.last_frame = now;
@@ -3173,7 +3514,8 @@ impl ApplicationHandler<AppEvent> for App {
                         if self.config_mtime != Some(mtime) {
                             self.config_mtime = Some(mtime);
                             self.config = Config::load();
-                            self.theme = self.config.active_theme();
+                            let t = self.config.active_theme();
+                            self.apply_base_theme(t);
                             if let Some(r) = self.renderer.as_mut() {
                                 r.update_metrics(&self.config);
                             }
@@ -3193,7 +3535,7 @@ impl ApplicationHandler<AppEvent> for App {
                                     .and_then(|p| std::fs::read_to_string(p).ok())
                                     .and_then(|raw| crate::config::Theme::from_omarchy_colors(&raw))
                                 {
-                                    self.theme = t;
+                                    self.apply_base_theme(t);
                                 }
                             }
                             self.omarchy_mtime = mtime;
@@ -3284,7 +3626,6 @@ impl ApplicationHandler<AppEvent> for App {
                             | ShaderPreset::Blacklight
                             | ShaderPreset::Circus
                             | ShaderPreset::ChromaSplit
-                            | ShaderPreset::Honeycomb
                     );
 
                 if self.editor.open {
@@ -3633,6 +3974,9 @@ impl ApplicationHandler<AppEvent> for App {
                     y: m.y,
                     items: &menu_labels,
                 });
+                if self.browser.open {
+                    renderer.layout_browser(&mut self.browser);
+                }
                 renderer.last_cursor_px =
                     (self.cursor_pos_px.0 as f32, self.cursor_pos_px.1 as f32);
                 renderer.render(

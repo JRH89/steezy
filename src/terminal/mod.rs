@@ -1,5 +1,5 @@
 use crate::blocks::{BlockStatus, BlockTracker};
-use crate::browser::{BrowserLine, BrowserLink};
+use crate::browser::ParsedPage;
 use crate::config::{Rgba, Theme};
 use crate::kitty_gfx::{DecodedImage, KittyEvent, KittyGfxScanner, KittyImageStore};
 use crate::media::{parse_osc999_payload, Osc999Action};
@@ -51,7 +51,7 @@ pub enum AppEvent {
     Osc999(PaneId, Osc999Action),
     OscExtra(PaneId, OscExtraEvent),
     VideoFrame(PaneId, DecodedImage),
-    BrowserLoaded(String, Vec<BrowserLine>, Vec<BrowserLink>),
+    BrowserLoaded(String, ParsedPage),
     KittyGfx(PaneId, KittyEvent),
     Exit(PaneId),
     Hive(crate::hive_link::HiveEvent),

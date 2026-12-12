@@ -1,6 +1,5 @@
-// Hivemind: the welcome splash's colours as a shader. Text takes a slow
-// diagonal cyan -> mint -> honey -> amber gradient with a soft shimmer;
-// backgrounds are left alone.
+// Hivemind: Hive's TUI look. Colours are left as drawn; only a soft honey
+// cursor glow and brief error/success tints.
 
 struct Uniforms {
     resolution: vec2<f32>,
@@ -38,44 +37,18 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
     return out;
 }
 
-// Splash colours, cycling cyan -> mint -> honey -> amber -> back.
-fn hive_gradient(t: f32) -> vec3<f32> {
-    let cyan = vec3<f32>(0.36, 0.93, 1.0);
-    let mint = vec3<f32>(0.55, 0.90, 0.68);
-    let honey = vec3<f32>(1.0, 0.78, 0.18);
-    let amber = vec3<f32>(1.0, 0.52, 0.10);
-    let x = fract(t) * 4.0;
-    if (x < 1.0) { return mix(cyan, mint, x); }
-    if (x < 2.0) { return mix(mint, honey, x - 1.0); }
-    if (x < 3.0) { return mix(honey, amber, x - 2.0); }
-    return mix(amber, cyan, x - 3.0);
-}
-
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let scene = textureSampleLevel(scene_tex, scene_sampler, in.uv, 0.0);
     let aspect = u.resolution.x / max(u.resolution.y, 1.0);
 
-    // Diagonal band drifting slowly, like the splash's HIVEMIND art.
-    let diag = in.uv.x * aspect * 0.35 + in.uv.y * 0.25;
-    let grad = hive_gradient(diag - u.time * 0.04);
-
-    // Recolour text (bright pixels), keeping its brightness so it stays readable.
-    let lum = dot(scene.rgb, vec3<f32>(0.299, 0.587, 0.114));
-    let text = smoothstep(0.22, 0.55, lum);
-    let grad_lum = dot(grad, vec3<f32>(0.299, 0.587, 0.114));
-    let painted = grad * (lum / max(grad_lum, 0.05)) * 1.08;
-    var col = mix(scene.rgb, min(painted, vec3<f32>(1.0)), text * 0.85);
-
-    // A soft shimmer sweeping across the text.
-    let sweep = pow(0.5 + 0.5 * sin((diag * 6.0 - u.time * 0.9)), 24.0);
-    col += grad * sweep * text * 0.25;
-
-    // Cursor glow and reactions in the same colours.
+    // Hive's look: leave colours exactly as drawn, with a soft honey cursor glow.
+    let honey = vec3<f32>(0.96, 0.72, 0.20);
+    var col = scene.rgb;
     let dc = length((in.uv - u.cursor_pos) * vec2<f32>(aspect, 1.0));
-    col += grad * exp(-dc * 16.0) * (0.04 + 0.08 * u.keystroke_pulse);
-    col += vec3<f32>(1.0, 0.52, 0.10) * u.error_pulse * 0.10 * (1.0 - text);
-    col += vec3<f32>(0.55, 0.90, 0.68) * u.success_pulse * 0.06 * (1.0 - text);
+    col += honey * exp(-dc * 16.0) * (0.03 + 0.06 * u.keystroke_pulse);
+    col += vec3<f32>(0.94, 0.39, 0.47) * u.error_pulse * 0.08;
+    col += vec3<f32>(0.43, 0.78, 0.55) * u.success_pulse * 0.05;
 
     return vec4<f32>(col, scene.a);
 }
